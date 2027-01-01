@@ -16,6 +16,7 @@ import { buildKitchenDiorama } from './render/kitchenMesh.js';
 import { createChefMesh } from './render/chefMesh.js';
 import { CHEF_IDS } from './render/characters.js';
 import { createCustomerQueue } from './render/customerMesh.js';
+import { getCustomerForOrder, getMoodFromRatio } from './ui/customers.js';
 import { createItemMesh, getItemVisualKey } from './render/foodMesh.js';
 import { createFxSystem } from './render/fx.js';
 import { createAudioSystem } from './audio/sound.js';
@@ -103,6 +104,7 @@ const customerQueue = createCustomerQueue(scene);
 
 // Active stage & dynamic entities
 let currentLevelId = LEVEL_DEFS[0].id;
+let currentDifficulty = localStorage.getItem('bistro_diff') === 'hard' ? 'hard' : 'normal';
 let chosenChefStyle = localStorage.getItem('bistro_chef') || CHEF_IDS[0];
 if (!CHEF_IDS.includes(chosenChefStyle)) chosenChefStyle = CHEF_IDS[0];
 let parsedGrid = null;
@@ -114,6 +116,11 @@ const chefRenderViews = new Map(); // reusable render view objects (zero per-fra
 const displayChefs = [];
 const remoteForSep = [];
 const localChopProgress = new Map(); // tileIdx -> { authVal, visVal } for 60fps Guest chop bar
+const localWashProgress = new Map(); // tileIdx -> { authVal, visVal } for 60fps Guest wash bar
+const powerUpMeshes = new Map(); // puId -> THREE.Group
+const quickChatMap = new Map(); // chefId -> { text, expiresAt }
+const angryPlayedOrders = new Set(); // orderId already played angry customer voice
+let lastDangerTickAt = 0;
 let predictedLocalChef = null; // 60fps Client-Side Prediction state for online Guest
 let lastPoseSimTime = -1;
 let lastDynamicSnapRef = null;
@@ -125,10 +132,11 @@ let camShake = 0;
 let steamAccum = 0;
 let smokeAccum = 0;
 
-function loadStageScene(levelId) {
+function loadStageScene(levelId, difficulty = currentDifficulty) {
   currentLevelId = LEVEL_MAP[levelId] ? levelId : LEVEL_DEFS[0].id;
+  currentDifficulty = difficulty === 'hard' ? 'hard' : 'normal';
   const levelDef = LEVEL_MAP[currentLevelId];
-  parsedGrid = parseLevelGrid(levelDef);
+  parsedGrid = parseLevelGrid(levelDef, currentDifficulty);
 
   if (diorama) scene.remove(diorama.group);
   for (const m of chefMeshes.values()) scene.remove(m.root);
@@ -137,6 +145,11 @@ function loadStageScene(levelId) {
   chefPoseAt.clear();
   chefRenderViews.clear();
   localChopProgress.clear();
+  localWashProgress.clear();
+  angryPlayedOrders.clear();
+  quickChatMap.clear();
+  for (const g of powerUpMeshes.values()) scene.remove(g);
+  powerUpMeshes.clear();
   predictedLocalChef = null;
   lastPoseSimTime = -1;
   lastDynamicSnapRef = null;
@@ -201,6 +214,10 @@ loadStageScene(currentLevelId);
 
 function handleEvents(events) {
   for (const ev of events) {
+    // Enrich customer-related events with deterministic gender/age voice profile
+    if ((ev.type === 'serve_ok' || ev.type === 'order_expire') && ev.orderId != null) {
+      ev.voice = getCustomerForOrder(ev.orderId).voice;
+    }
     audio.playEvent(ev);
     if (ev.type === 'chop_hit') {
       const def = INGREDIENTS[ev.ingredient];
@@ -210,16 +227,30 @@ function handleEvents(events) {
     } else if (ev.type === 'serve_ok') {
       fx.burstServeConfetti(ev.x, ev.z);
       camShake = Math.max(camShake, 0.25);
-      if (ev.orderId != null) customerQueue.triggerServe(ev.orderId);
+      if (ev.orderId != null) {
+        customerQueue.triggerServe(ev.orderId);
+        angryPlayedOrders.delete(ev.orderId);
+      }
       hud.showCustomerBurst(`❤️ ⭐ +${ev.total}`, '#fde047');
       hud.addPopup(ev.x, ev.z, `+${ev.total}${ev.tip > 0 ? ` (Tip +${ev.tip})` : ''}`, '#fde047');
     } else if (ev.type === 'serve_wrong') {
       camShake = Math.max(camShake, 0.35);
       hud.addPopup(ev.x, ev.z, `SALAH -${ev.penalty}`, '#fb7185');
     } else if (ev.type === 'order_expire') {
+      if (ev.orderId != null) angryPlayedOrders.delete(ev.orderId);
       camShake = Math.max(camShake, 0.38);
       hud.showCustomerBurst(`💢 Kecewa -${ev.penalty}`, '#fb7185');
       hud.addPopup(0, -1.5, `TELAT -${ev.penalty}`, '#fb7185');
+    } else if (ev.type === 'powerup_pickup') {
+      const lbl = ev.kind === 'speed_boots' ? '⚡ SEPATU KILAT!' : '🔪 PISAU TAJAM!';
+      hud.addPopup(ev.x, ev.z, lbl, ev.kind === 'speed_boots' ? '#fde047' : '#38bdf8');
+    } else if (ev.type === 'social_grab') {
+      hud.addPopup(ev.x, ev.z, '✋ JAMBAK!', '#fbbf24');
+    } else if (ev.type === 'social_shove') {
+      hud.addPopup(ev.x, ev.z, '💨 LEMPAR!', '#38bdf8');
+    } else if (ev.type === 'social_bonk') {
+      camShake = Math.max(camShake, 0.22);
+      hud.addPopup(ev.x, ev.z, '💫 BONK!', '#fb7185');
     } else if (ev.type === 'fire_start') {
       camShake = Math.max(camShake, 0.45);
       hud.addPopup(ev.x, ev.z, 'API! 🔥', '#fb923c');
@@ -229,12 +260,47 @@ function handleEvents(events) {
       screenState = 'gameover';
       if (latestSnapshot) {
         latestSnapshot.gameOver = true;
+        latestSnapshot.victory = Boolean(ev.victory);
         latestSnapshot.score = ev.score;
         latestSnapshot.stars = ev.stars;
+        if (ev.servedCount != null) latestSnapshot.servedCount = ev.servedCount;
+        if (ev.orderTarget != null) latestSnapshot.orderTarget = ev.orderTarget;
         hud.renderGameOver(latestSnapshot);
       }
     }
   }
+}
+
+function createPowerUpMesh(type) {
+  const g = new THREE.Group();
+  const isBoots = type === 'speed_boots';
+  const mainCol = isBoots ? '#facc15' : '#38bdf8';
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.42, 0.56, 28),
+    new THREE.MeshBasicMaterial({ color: mainCol, side: THREE.DoubleSide, transparent: true, opacity: 0.85, depthWrite: false })
+  );
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.04;
+  g.add(ring);
+
+  const orb = new THREE.Group();
+  orb.name = 'icon';
+  orb.position.y = 0.72;
+  if (isBoots) {
+    const sole = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.14, 0.22), new THREE.MeshStandardMaterial({ color: '#f59e0b', roughness: 0.25, emissive: '#ca8a04', emissiveIntensity: 0.4 }));
+    const ankle = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.34, 0.22), new THREE.MeshStandardMaterial({ color: '#fde047', roughness: 0.2, emissive: '#eab308', emissiveIntensity: 0.45 }));
+    ankle.position.set(-0.1, 0.18, 0);
+    orb.add(sole, ankle);
+  } else {
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.24, 0.04), new THREE.MeshStandardMaterial({ color: '#e0f2fe', metalness: 0.9, roughness: 0.12, emissive: '#0284c7', emissiveIntensity: 0.45 }));
+    blade.position.x = 0.1;
+    const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.26, 8), new THREE.MeshStandardMaterial({ color: '#0369a1', roughness: 0.4 }));
+    handle.rotation.z = Math.PI / 2;
+    handle.position.x = -0.22;
+    orb.add(blade, handle);
+  }
+  g.add(orb);
+  return g;
 }
 
 function reconcileLocalChef(authChef, now = performance.now()) {
@@ -253,9 +319,17 @@ function reconcileLocalChef(authChef, now = performance.now()) {
       dashDirX: Math.sin(authChef.rot || 0),
       dashDirZ: Math.cos(authChef.rot || 0),
       chopping: Boolean(authChef.chopping),
+      washing: Boolean(authChef.washing),
       localChopLock: false,
       localChopTileIdx: -1,
       localChopLockAt: 0,
+      localWashLock: false,
+      localWashTileIdx: -1,
+      localWashLockAt: 0,
+      speedBoostTimer: authChef.speedBoostTimer || 0,
+      sharpKnifeTimer: authChef.sharpKnifeTimer || 0,
+      rootTimer: authChef.rootTimer || 0,
+      stunTimer: authChef.stunTimer || 0,
       visualOffsetX: 0,
       visualOffsetZ: 0,
       idleDivergeSince: 0,
@@ -264,11 +338,23 @@ function reconcileLocalChef(authChef, now = performance.now()) {
     return;
   }
 
-  if (authChef.chopping) {
-    const wasChopping = predictedLocalChef.chopping && !predictedLocalChef.localChopLock;
+  // Sync buff & crowd-control timers from Host onto Guest prediction
+  predictedLocalChef.speedBoostTimer = authChef.speedBoostTimer || 0;
+  predictedLocalChef.sharpKnifeTimer = authChef.sharpKnifeTimer || 0;
+  predictedLocalChef.rootTimer = authChef.rootTimer || 0;
+  predictedLocalChef.stunTimer = authChef.stunTimer || 0;
+
+  if (authChef.chopping || authChef.washing) {
+    const isChop = Boolean(authChef.chopping);
+    const wasLocked = isChop
+      ? predictedLocalChef.chopping && !predictedLocalChef.localChopLock
+      : predictedLocalChef.washing && !predictedLocalChef.localWashLock;
     predictedLocalChef.localChopLock = false;
     predictedLocalChef.localChopTileIdx = -1;
-    predictedLocalChef.chopping = true;
+    predictedLocalChef.localWashLock = false;
+    predictedLocalChef.localWashTileIdx = -1;
+    predictedLocalChef.chopping = isChop;
+    predictedLocalChef.washing = !isChop;
     predictedLocalChef.vx = 0;
     predictedLocalChef.vz = 0;
     predictedLocalChef.speed = 0;
@@ -276,9 +362,9 @@ function reconcileLocalChef(authChef, now = performance.now()) {
     predictedLocalChef.rot = authChef.rot;
     predictedLocalChef.idleDivergeSince = 0;
 
-    // Lock position ONCE on chop entry (or if clearly off) using decaying visualOffset instead of repeated sliding
+    // Lock position ONCE on chop/wash entry (or if clearly off) using decaying visualOffset instead of repeated sliding
     const gap = Math.hypot(authChef.x - predictedLocalChef.x, authChef.z - predictedLocalChef.z);
-    if (!wasChopping || gap > 0.35) {
+    if (!wasLocked || gap > 0.35) {
       const oldVisX = predictedLocalChef.x + predictedLocalChef.visualOffsetX;
       const oldVisZ = predictedLocalChef.z + predictedLocalChef.visualOffsetZ;
       predictedLocalChef.x = authChef.x;
@@ -298,15 +384,19 @@ function reconcileLocalChef(authChef, now = performance.now()) {
     return;
   }
 
-  // Host says not chopping: honor local chop-lock briefly until confirmed or 400ms safety timeout
+  // Host says not chopping/washing: honor local locks briefly until confirmed or 400ms safety timeout
   if (predictedLocalChef.localChopLock) {
-    if (now - predictedLocalChef.localChopLockAt < 400) {
-      return;
-    }
+    if (now - predictedLocalChef.localChopLockAt < 400) return;
     predictedLocalChef.localChopLock = false;
     predictedLocalChef.localChopTileIdx = -1;
   }
+  if (predictedLocalChef.localWashLock) {
+    if (now - predictedLocalChef.localWashLockAt < 400) return;
+    predictedLocalChef.localWashLock = false;
+    predictedLocalChef.localWashTileIdx = -1;
+  }
   predictedLocalChef.chopping = false;
+  predictedLocalChef.washing = false;
 
   // Client-authoritative movement: do NOT tug local prediction during normal motion!
   // Only snap on huge divergence (>3.5 units, e.g. reset/rejected jump) or glide gently if idle drift persists >500ms.
@@ -336,17 +426,19 @@ function reconcileLocalChef(authChef, now = performance.now()) {
   }
 }
 
-function rebaseGuestChopProgress(snap) {
+function rebaseGuestWorkProgress(snap) {
   if (!snap?.tiles) {
     localChopProgress.clear();
+    localWashProgress.clear();
     return;
   }
-  const activeTiles = new Set();
+  const activeChop = new Set();
+  const activeWash = new Set();
   for (let i = 0; i < snap.tiles.length; i++) {
     const dt = snap.tiles[i];
     const item = dt.item;
     if (item && item.kind === 'ingredient' && item.state === 'raw' && item.chopProgress > 0 && item.chopProgress < 1) {
-      activeTiles.add(dt.i);
+      activeChop.add(dt.i);
       const prev = localChopProgress.get(dt.i);
       const authVal = item.chopProgress;
       if (!prev || prev.visVal - authVal > 0.35) {
@@ -356,15 +448,34 @@ function rebaseGuestChopProgress(snap) {
         if (authVal > prev.visVal) prev.visVal = authVal;
       }
     }
+    if (item && item.kind === 'plate' && item.dirty && item.washProgress > 0 && item.washProgress < 1) {
+      activeWash.add(dt.i);
+      const prev = localWashProgress.get(dt.i);
+      const authVal = item.washProgress;
+      if (!prev || prev.visVal - authVal > 0.35) {
+        localWashProgress.set(dt.i, { authVal, visVal: authVal });
+      } else {
+        prev.authVal = authVal;
+        if (authVal > prev.visVal) prev.visVal = authVal;
+      }
+    }
   }
   for (const key of localChopProgress.keys()) {
-    if (!activeTiles.has(key)) localChopProgress.delete(key);
+    if (!activeChop.has(key)) localChopProgress.delete(key);
+  }
+  for (const key of localWashProgress.keys()) {
+    if (!activeWash.has(key)) localWashProgress.delete(key);
   }
 }
 
 const net = createClientNet({
   onRoomUpdate(room, pid) {
-    if (room.levelId !== currentLevelId) loadStageScene(room.levelId);
+    const nextDiff = room.difficulty === 'hard' ? 'hard' : 'normal';
+    if (room.levelId !== currentLevelId || nextDiff !== currentDifficulty) {
+      loadStageScene(room.levelId, nextDiff);
+    }
+    audio.unlock();
+    audio.playUiSound?.('lobby_ready');
     screenState = 'lobby';
     hud.setScreen('lobby', {
       room,
@@ -378,7 +489,8 @@ const net = createClientNet({
     audio.unlock();
     audio.startMusic();
     audio.setPanic(false);
-    loadStageScene(room.levelId);
+    const nextDiff = room.difficulty === 'hard' ? 'hard' : 'normal';
+    loadStageScene(room.levelId, nextDiff);
     clearPreviewChefs();
     latestSnapshot = snapshot;
     const now = performance.now();
@@ -402,7 +514,7 @@ const net = createClientNet({
   onReturnLobby(room, pid) {
     audio.stopMusic();
     screenState = 'lobby';
-    loadStageScene(room.levelId);
+    loadStageScene(room.levelId, room.difficulty === 'hard' ? 'hard' : 'normal');
     hud.setScreen('lobby', {
       room,
       playerId: pid,
@@ -410,6 +522,11 @@ const net = createClientNet({
       transport: net.getTransportLabel(),
       pingMs: net.getPingMs(),
     });
+  },
+  onQuickChat({ chefId, text }) {
+    if (!chefId || !text) return;
+    quickChatMap.set(chefId, { text, expiresAt: performance.now() + 3400 });
+    audio.playUiSound?.('quick_chat');
   },
   onReturnMenu() {
     audio.stopMusic();
@@ -477,7 +594,7 @@ const net = createClientNet({
 
     latestSnapshot = snap;
     if (isGuest) {
-      rebaseGuestChopProgress(snap);
+      rebaseGuestWorkProgress(snap);
       const myId = net.getPlayerId();
       const me = snap.chefs.find((c) => c.id === myId);
       if (me && (!snapStaleVsPose || !predictedLocalChef)) {
@@ -499,17 +616,17 @@ const net = createClientNet({
 });
 
 const hud = createHud(uiRoot, {
-  onPreviewLevel(levelId) {
-    loadStageScene(levelId);
+  onPreviewLevel(levelId, difficulty) {
+    loadStageScene(levelId, difficulty || currentDifficulty);
   },
   onSelectChef(chefStyleId) {
     chosenChefStyle = chefStyleId;
-    if (screenState === 'menu') loadStageScene(currentLevelId);
+    if (screenState === 'menu') loadStageScene(currentLevelId, currentDifficulty);
   },
-  async onCreateRoom(name, levelId, isTutorial = false) {
+  async onCreateRoom(name, levelId, isTutorial = false, difficulty = 'normal') {
     audio.unlock();
     try {
-      await net.createRoom(name, levelId, chosenChefStyle, isTutorial);
+      await net.createRoom(name, levelId, chosenChefStyle, isTutorial, difficulty);
     } catch (e) {
       hud.setError(e.message);
     }
@@ -525,17 +642,41 @@ const hud = createHud(uiRoot, {
   onSelectLevel(levelId) {
     net.selectLevel(levelId);
   },
+  onSetDifficulty(diff) {
+    net.setDifficulty(diff);
+  },
+  onToggleReady() {
+    net.toggleReady();
+  },
   onToggleTutorial(flag) {
     net.setTutorial(flag);
   },
   onStartOnline() {
     net.startOnlineGame();
   },
-  onStartSolo(levelId, name, isTutorial = false) {
-    net.startSolo(levelId, name, chosenChefStyle, isTutorial);
+  onStartSolo(levelId, name, isTutorial = false, difficulty = 'normal') {
+    net.startSolo(levelId, name, chosenChefStyle, isTutorial, difficulty);
   },
-  onRestart(levelId, isTutorial) {
-    net.restartGame(levelId, isTutorial);
+  onRestart(levelId, isTutorial, difficulty) {
+    net.restartGame(levelId, isTutorial, difficulty || currentDifficulty);
+  },
+  onEmote(emoteId) {
+    if (screenState === 'play') {
+      audio.unlock();
+      net.sendEmote(emoteId);
+    }
+  },
+  onSocialAction(kind) {
+    if (screenState === 'play') {
+      audio.unlock();
+      net.sendSocialAction(kind);
+    }
+  },
+  onQuickChat(text) {
+    if (screenState === 'play') {
+      audio.unlock();
+      net.sendQuickChat(text);
+    }
   },
   onReturnLobby() {
     net.returnLobby();
@@ -583,7 +724,11 @@ const controls = createControls({
         if (
           action === 'dash' &&
           !predictedLocalChef.chopping &&
+          !predictedLocalChef.washing &&
           !predictedLocalChef.localChopLock &&
+          !predictedLocalChef.localWashLock &&
+          (predictedLocalChef.stunTimer || 0) <= 0 &&
+          (predictedLocalChef.rootTimer || 0) <= 0 &&
           predictedLocalChef.dashCooldown <= 0
         ) {
           predictedLocalChef.dashTimer = DASH_DURATION;
@@ -591,8 +736,17 @@ const controls = createControls({
           predictedLocalChef.dashDirX = Math.sin(predictedLocalChef.rot);
           predictedLocalChef.dashDirZ = Math.cos(predictedLocalChef.rot);
           fx.burstDash(predictedLocalChef.x, predictedLocalChef.z);
-        } else if (action === 'work' && !predictedLocalChef.chopping && !predictedLocalChef.localChopLock && parsedGrid && latestSnapshot) {
-          // Instant local chop-lock prediction so Guest stops immediately & faces cutting board without sliding!
+        } else if (
+          action === 'work' &&
+          !predictedLocalChef.chopping &&
+          !predictedLocalChef.washing &&
+          !predictedLocalChef.localChopLock &&
+          !predictedLocalChef.localWashLock &&
+          (predictedLocalChef.stunTimer || 0) <= 0 &&
+          parsedGrid &&
+          latestSnapshot
+        ) {
+          // Instant local chop-lock / wash-lock prediction so Guest stops immediately & faces tile without sliding!
           const myId = net.getPlayerId();
           const myChef = latestSnapshot.chefs.find((c) => c.id === myId);
           if (!myChef?.heldItem) {
@@ -617,12 +771,41 @@ const controls = createControls({
                 predictedLocalChef.dashTimer = 0;
                 predictedLocalChef.rot = Math.atan2(tile.x - predictedLocalChef.x, tile.z - predictedLocalChef.z);
               }
+            } else if (tile && tile.type === TILE_TYPE.SINK) {
+              const dyn = latestSnapshot.tiles?.find((t) => t.i === targetIdx);
+              const item = dyn?.item;
+              if (item && item.kind === 'plate' && item.dirty) {
+                predictedLocalChef.localWashLock = true;
+                predictedLocalChef.localWashTileIdx = targetIdx;
+                predictedLocalChef.localWashLockAt = performance.now();
+                predictedLocalChef.washing = true;
+                predictedLocalChef.vx = 0;
+                predictedLocalChef.vz = 0;
+                predictedLocalChef.speed = 0;
+                predictedLocalChef.dashTimer = 0;
+                predictedLocalChef.rot = Math.atan2(tile.x - predictedLocalChef.x, tile.z - predictedLocalChef.z);
+              }
             }
           }
         }
       }
       net.sendAction(action, isGuest ? predictedLocalChef : null);
     }
+  },
+  onEmote(emoteId) {
+    if (screenState === 'play') {
+      audio.unlock();
+      net.sendEmote(emoteId);
+    }
+  },
+  onSocialAction(kind) {
+    if (screenState === 'play') {
+      audio.unlock();
+      net.sendSocialAction(kind);
+    }
+  },
+  onToggleQuickChat() {
+    if (screenState === 'play') hud.toggleQuickChat();
   },
   onSwitchChef() {
     if (screenState === 'play' && net.getMode() === 'solo') {
@@ -748,12 +931,22 @@ function animate(now) {
       net.tickHost(now);
     } else {
       if (predictedLocalChef && parsedGrid) {
-        // Expire unconfirmed local chop-lock after 400ms safety timeout
+        // Expire unconfirmed local chop/wash locks after 400ms safety timeout
         if (predictedLocalChef.localChopLock && now - predictedLocalChef.localChopLockAt >= 400) {
           predictedLocalChef.localChopLock = false;
           predictedLocalChef.localChopTileIdx = -1;
           predictedLocalChef.chopping = false;
         }
+        if (predictedLocalChef.localWashLock && now - predictedLocalChef.localWashLockAt >= 400) {
+          predictedLocalChef.localWashLock = false;
+          predictedLocalChef.localWashTileIdx = -1;
+          predictedLocalChef.washing = false;
+        }
+        predictedLocalChef.speedBoostTimer = Math.max(0, (predictedLocalChef.speedBoostTimer || 0) - dt);
+        predictedLocalChef.sharpKnifeTimer = Math.max(0, (predictedLocalChef.sharpKnifeTimer || 0) - dt);
+        predictedLocalChef.rootTimer = Math.max(0, (predictedLocalChef.rootTimer || 0) - dt);
+        predictedLocalChef.stunTimer = Math.max(0, (predictedLocalChef.stunTimer || 0) - dt);
+
         // Smoothly decay visualOffset toward 0
         const vDecay = Math.exp(-dt * 12);
         predictedLocalChef.visualOffsetX *= vDecay;
@@ -761,8 +954,15 @@ function animate(now) {
         if (Math.abs(predictedLocalChef.visualOffsetX) < 0.001) predictedLocalChef.visualOffsetX = 0;
         if (Math.abs(predictedLocalChef.visualOffsetZ) < 0.001) predictedLocalChef.visualOffsetZ = 0;
 
-        // 60 FPS Client-Side Prediction (paused during Strict Chopping Lock!)
-        if (!predictedLocalChef.chopping && !predictedLocalChef.localChopLock) {
+        // 60 FPS Client-Side Prediction (paused during Strict Chopping/Washing Lock, stun, or root!)
+        if (
+          !predictedLocalChef.chopping &&
+          !predictedLocalChef.washing &&
+          !predictedLocalChef.localChopLock &&
+          !predictedLocalChef.localWashLock &&
+          (predictedLocalChef.stunTimer || 0) <= 0 &&
+          (predictedLocalChef.rootTimer || 0) <= 0
+        ) {
           predictedLocalChef.input = input;
           stepChefMotion(predictedLocalChef, dt, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows);
 
@@ -774,7 +974,11 @@ function animate(now) {
               const oc = latestSnapshot.chefs[i];
               if (oc.id === myId) continue;
               const disp = chefDisplay.get(oc.id);
-              remoteForSep.push(disp ? { id: oc.id, x: disp.x, z: disp.z, chopping: oc.chopping } : oc);
+              remoteForSep.push(
+                disp
+                  ? { id: oc.id, x: disp.x, z: disp.z, chopping: oc.chopping, washing: oc.washing }
+                  : oc
+              );
             }
           }
           if (remoteForSep.length > 0) {
@@ -914,33 +1118,113 @@ function animate(now) {
       view.heldItem = c.heldItem;
       view.targetTileIndex = renderTargetTile;
       view.chopping = renderChopping;
-      view.washing = c.washing;
+      view.washing = isGuest && c.id === myId && predictedLocalChef
+        ? Boolean(predictedLocalChef.washing || predictedLocalChef.localWashLock)
+        : c.washing;
       view.spraying = c.spraying;
       view.actionAnim = c.actionAnim;
       view.throwAnim = c.throwAnim;
+      view.activeEmote = c.activeEmote;
+      view.emoteCooldown = c.emoteCooldown;
+      view.socialCooldown = c.socialCooldown;
+      view.rootTimer = c.rootTimer;
+      view.stunTimer = c.stunTimer;
+      view.speedBoostTimer = c.speedBoostTimer;
+      view.sharpKnifeTimer = c.sharpKnifeTimer;
 
       displayChefs.push(view);
       cm.update(view, dt, c.id === myId, elapsed, diorama.steelTex);
       if (c.spraying) fx.burstFoam(renderX, renderZ, renderRot);
     }
 
-    // Guest-side 60 FPS local chop progress prediction (capped slightly above authoritative 4 Hz value)
+    // Guest-side 60 FPS local chop & wash progress prediction (capped slightly above 4 Hz snapshot)
     if (isGuest && screenState === 'play' && latestSnapshot.tiles) {
       for (let i = 0; i < displayChefs.length; i++) {
         const dc = displayChefs[i];
-        if (!dc.chopping || dc.targetTileIndex < 0) continue;
-        const dyn = latestSnapshot.tiles.find((t) => t.i === dc.targetTileIndex);
-        const item = dyn?.item;
-        if (!item || item.kind !== 'ingredient' || item.state !== 'raw') continue;
-        const def = INGREDIENTS[item.type];
-        if (!def?.choppable || !def.chopTime) continue;
-        let rec = localChopProgress.get(dc.targetTileIndex);
-        if (!rec) {
-          rec = { authVal: item.chopProgress || 0, visVal: item.chopProgress || 0 };
-          localChopProgress.set(dc.targetTileIndex, rec);
+        if (dc.targetTileIndex < 0) continue;
+        const workMult = (dc.sharpKnifeTimer || 0) > 0 ? 2.0 : 1.0;
+        if (dc.chopping) {
+          const dyn = latestSnapshot.tiles.find((t) => t.i === dc.targetTileIndex);
+          const item = dyn?.item;
+          if (!item || item.kind !== 'ingredient' || item.state !== 'raw') continue;
+          const def = INGREDIENTS[item.type];
+          if (!def?.choppable || !def.chopTime) continue;
+          let rec = localChopProgress.get(dc.targetTileIndex);
+          if (!rec) {
+            rec = { authVal: item.chopProgress || 0, visVal: item.chopProgress || 0 };
+            localChopProgress.set(dc.targetTileIndex, rec);
+          }
+          const ceiling = Math.min(0.99, rec.authVal + 0.26);
+          rec.visVal = Math.min(ceiling, rec.visVal + (dt * workMult) / def.chopTime);
+        } else if (dc.washing) {
+          const dyn = latestSnapshot.tiles.find((t) => t.i === dc.targetTileIndex);
+          const item = dyn?.item;
+          if (!item || item.kind !== 'plate' || !item.dirty) continue;
+          let rec = localWashProgress.get(dc.targetTileIndex);
+          if (!rec) {
+            rec = { authVal: item.washProgress || 0, visVal: item.washProgress || 0 };
+            localWashProgress.set(dc.targetTileIndex, rec);
+          }
+          const ceiling = Math.min(0.99, rec.authVal + 0.26);
+          rec.visVal = Math.min(ceiling, rec.visVal + (dt * workMult) / 1.75);
         }
-        const ceiling = Math.min(0.99, rec.authVal + 0.26);
-        rec.visVal = Math.min(ceiling, rec.visVal + dt / def.chopTime);
+      }
+    }
+
+    // Sync rotating 3D floor power-ups
+    const livePU = new Set();
+    for (const pu of latestSnapshot.powerUps || []) {
+      livePU.add(pu.id);
+      let mesh = powerUpMeshes.get(pu.id);
+      if (!mesh) {
+        mesh = createPowerUpMesh(pu.type);
+        scene.add(mesh);
+        powerUpMeshes.set(pu.id, mesh);
+      }
+      mesh.position.set(pu.x, 0, pu.z);
+      const icon = mesh.getObjectByName('icon');
+      if (icon) {
+        icon.rotation.y = elapsed * 2.8;
+        icon.position.y = 0.72 + Math.sin(elapsed * 4.2 + pu.id) * 0.14;
+      }
+    }
+    for (const [id, mesh] of powerUpMeshes.entries()) {
+      if (!livePU.has(id)) {
+        scene.remove(mesh);
+        powerUpMeshes.delete(id);
+      }
+    }
+
+    // Play customer angry voice ONCE when an order enters angry mood
+    if (screenState === 'play' && latestSnapshot.orders) {
+      const liveOrders = new Set();
+      for (const o of latestSnapshot.orders) {
+        liveOrders.add(o.id);
+        const mood = getMoodFromRatio(o.timeLeft / o.timeLimit);
+        if (mood === 'angry' && !angryPlayedOrders.has(o.id)) {
+          angryPlayedOrders.add(o.id);
+          audio.playEvent({ type: 'customer_angry', voice: getCustomerForOrder(o.id).voice });
+        }
+      }
+      for (const oid of angryPlayedOrders) {
+        if (!liveOrders.has(oid)) angryPlayedOrders.delete(oid);
+      }
+    }
+
+    // Subtle danger countdown tick while any pot/pan is in final 5.5s before burning
+    if (screenState === 'play' && !latestSnapshot.isTutorial && now - lastDangerTickAt >= 950) {
+      const hasDanger = (latestSnapshot.tiles || []).some(
+        (t) =>
+          t.item &&
+          (t.item.kind === 'pot' || t.item.kind === 'pan') &&
+          t.item.cookProgress >= 1 &&
+          !t.item.burned &&
+          (t.item.burnTimeLeft ?? 99) <= 5.5 &&
+          (t.item.burnTimeLeft ?? 0) > 0
+      );
+      if (hasDanger) {
+        lastDangerTickAt = now;
+        audio.playEvent({ type: 'burn_danger_tick' });
       }
     }
 
@@ -994,7 +1278,9 @@ function animate(now) {
         projectToScreen,
         customerBubbles,
         displayChefs,
-        isGuest ? localChopProgress : null
+        isGuest ? localChopProgress : null,
+        isGuest ? localWashProgress : null,
+        quickChatMap
       );
     }
   } else if (diorama) {

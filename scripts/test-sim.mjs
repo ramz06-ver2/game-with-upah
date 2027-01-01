@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
-import { createKitchenSim } from '../src/shared/kitchenSim.js';
+import {
+  DEFAULT_CHEF_STYLES,
+  EMOTE_COOLDOWN,
+  SOCIAL_COOLDOWN,
+  createKitchenSim,
+} from '../src/shared/kitchenSim.js';
+import { CUSTOMERS } from '../src/client/ui/customers.js';
 import { INGREDIENTS, RECIPES } from '../src/shared/recipes.js';
 import { TILE_TYPE } from '../src/shared/levels.js';
 
@@ -268,14 +274,23 @@ console.log('5) Testing Tutorial Mode (1 of each recipe completes level) & lean 
   console.log('   OK (3/3 tutorial recipes completed -> 3 stars!)');
 }
 
-console.log('6) Testing Dual Serving Windows (left & right) on Burger Express...');
+console.log('6) Testing Normal (1 serving window) vs Hard (2 serving windows + tighter timer) on Burger Express...');
 {
+  const ctrlNorm = createKitchenSim('burger_express', [{ id: 'p1', name: 'ChefA', color: '#ff0000' }], {
+    difficulty: 'normal',
+    rng: () => 0.01,
+  });
+  assert.equal(ctrlNorm.sim.tiles.filter((t) => t.type === TILE_TYPE.SERVING).length, 1, 'Expected 1 serving window in Normal mode');
+
   const ctrl = createKitchenSim('burger_express', [{ id: 'p1', name: 'ChefA', color: '#ff0000' }], {
+    difficulty: 'hard',
     rng: () => 0.01, // deterministically pick classic_burger
   });
   const { sim } = ctrl;
+  assert.ok(sim.timeLeft < ctrlNorm.sim.timeLeft, 'Expected tighter duration in Hard mode');
+  assert.ok(sim.orderTarget > ctrlNorm.sim.orderTarget, 'Expected higher order target in Hard mode');
   const servingTiles = sim.tiles.filter((t) => t.type === TILE_TYPE.SERVING);
-  assert.equal(servingTiles.length, 2, 'Expected 2 serving windows on Burger Express');
+  assert.equal(servingTiles.length, 2, 'Expected 2 serving windows on Burger Express Hard mode');
   const leftWin = servingTiles.find((t) => t.col === 0);
   const rightWin = servingTiles.find((t) => t.col === sim.cols - 1);
   assert.ok(leftWin && rightWin, 'Expected left (col=0) and right (col=cols-1) serving windows');
@@ -405,6 +420,132 @@ console.log('8) Testing Client-Authoritative State Sync, Seq Guard, Teleport Rej
   assert.equal(typeof pose.chefs[0].actionAnim, 'number');
   assert.equal(typeof pose.chefs[0].throwAnim, 'number');
   console.log('   OK (applyClientState seq guard, sanity cap & pose packet verified)');
+}
+
+console.log('9) Testing Corner Dirty Plate Fix, Strict Washing Lock, Pot 0/3-3/3 & 5.5s Burn Warning...');
+{
+  const ctrl = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'Washer', color: '#ff0000' }]);
+  const { sim } = ctrl;
+  const chef = sim.chefs[0];
+  const retTile = sim.tiles.find((t) => t.type === TILE_TYPE.PLATE_RETURN);
+  const sink = sim.tiles.find((t) => t.type === TILE_TYPE.SINK);
+  // Block primary PLATE_RETURN so fallback must pick a REACHABLE counter (never corner 0,0!)
+  retTile.item = { id: 901, kind: 'plate', dirty: true, washProgress: 0, contents: [] };
+  sim.pendingPlates.push(0.1);
+  stepFor(ctrl, 0.2);
+  const spawned = sim.tiles.find((t) => t !== retTile && t.item?.kind === 'plate' && t.item?.dirty);
+  assert.ok(spawned, 'Expected dirty plate fallback spawn');
+  assert.ok(!(spawned.col === 0 && spawned.row === 0), 'Dirty plate must NEVER spawn in corner (0,0)');
+  const adjFloor = sim.tiles.some(
+    (t) => t.type === TILE_TYPE.FLOOR && Math.abs(t.col - spawned.col) + Math.abs(t.row - spawned.row) === 1
+  );
+  assert.ok(adjFloor, 'Fallback dirty plate counter must be orthogonally adjacent to floor');
+
+  // Strict Washing Lock: single work press auto-washes to completion
+  sink.item = spawned.item;
+  spawned.item = null;
+  faceTile(sim, chef, sink);
+  ctrl.triggerAction('p1', 'work');
+  assert.equal(chef.washing, true, 'Expected strict washing lock after single E press');
+  stepFor(ctrl, 2.0);
+  assert.equal(sink.item.dirty, false, 'Expected plate clean after washing lock completes');
+  assert.equal(chef.washing, false, 'Expected washing lock released');
+
+  // Pot 2-phase burn warning at <= 5.5s remaining
+  const potTile = sim.tiles.find((t) => t.type === TILE_TYPE.STOVE && t.item?.kind === 'pot');
+  potTile.item.ingredients = [
+    { type: 'tomato', state: 'chopped' },
+    { type: 'tomato', state: 'chopped' },
+    { type: 'tomato', state: 'chopped' },
+  ];
+  potTile.item.cookProgress = 1;
+  potTile.item.burnProgress = 0;
+  potTile.item.warned = false;
+  ctrl.drainEvents();
+  stepFor(ctrl, 7.0); // 11.5 - 7.0 = 4.5s <= 5.5s -> triggers burn_warn!
+  const evs = ctrl.drainEvents();
+  assert.ok(evs.some((e) => e.type === 'burn_warn'), 'Expected burn_warn when <= 5.5s left');
+  assert.ok(potTile.item.burnTimeLeft <= 5.5 && potTile.item.burnTimeLeft > 0, 'Expected accurate burnTimeLeft');
+  console.log('   OK (corner fix, strict washing lock & 5.5s danger burn timer verified)');
+}
+
+console.log('10) Testing Order Target Victory/Defeat, 6 Emotes, Unified 3s Social CD, Power-Ups & 10/9 Roster...');
+{
+  assert.equal(DEFAULT_CHEF_STYLES.length, 10, 'Expected 10 chef styles');
+  assert.equal(CUSTOMERS.length, 9, 'Expected 9 customer variants');
+  for (const cu of CUSTOMERS) {
+    assert.ok(['male', 'female', 'child'].includes(cu.voice), `Invalid voice for ${cu.name}: ${cu.voice}`);
+  }
+
+  // Target victory
+  const ctrlWin = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], {
+    orderTarget: 2,
+    rng: () => 0.01,
+  });
+  const winServe = ctrlWin.sim.tiles.find((t) => t.type === TILE_TYPE.SERVING);
+  for (let i = 0; i < 2; i++) {
+    ctrlWin.sim.chefs[0].heldItem = {
+      id: 800 + i,
+      kind: 'plate',
+      dirty: false,
+      washProgress: 1,
+      contents: [{ type: 'tomato', state: 'cooked' }, { type: 'tomato', state: 'cooked' }, { type: 'tomato', state: 'cooked' }],
+    };
+    faceTile(ctrlWin.sim, ctrlWin.sim.chefs[0], winServe);
+    ctrlWin.triggerAction('p1', 'interact');
+    stepFor(ctrlWin, 0.25);
+  }
+  assert.equal(ctrlWin.sim.gameOver, true);
+  assert.equal(ctrlWin.sim.victory, true, 'Expected victory=true when orderTarget reached');
+
+  // Time-out defeat
+  const ctrlLose = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], { orderTarget: 5 });
+  ctrlLose.sim.timeLeft = 0.04;
+  ctrlLose.step(0.05);
+  assert.equal(ctrlLose.sim.gameOver, true);
+  assert.equal(ctrlLose.sim.victory, false, 'Expected victory=false when timer expires');
+
+  // Emotes (0.84s CD) & unified social cooldown (3.0s, never drops heldItem!)
+  const ctrlSoc = createKitchenSim('bistro_sunlit', [
+    { id: 'p1', name: 'Attacker', color: '#ff0000' },
+    { id: 'p2', name: 'Target', color: '#0000ff' },
+  ]);
+  const a = ctrlSoc.sim.chefs[0];
+  const b = ctrlSoc.sim.chefs[1];
+  a.x = 0; a.z = 0; a.rot = Math.PI / 2;
+  b.x = 1.1; b.z = 0;
+  b.heldItem = { id: 777, kind: 'ingredient', type: 'tomato', state: 'raw', chopProgress: 0 };
+
+  assert.equal(ctrlSoc.triggerEmote('p1', 'angry'), true);
+  assert.equal(ctrlSoc.triggerEmote('p1', 'happy'), false, 'Expected emote cooldown active');
+  assert.ok(Math.abs(a.emoteCooldown - EMOTE_COOLDOWN) < 0.01);
+
+  assert.equal(ctrlSoc.triggerSocialAction('p1', 'grab'), true);
+  assert.ok(Math.abs(a.socialCooldown - SOCIAL_COOLDOWN) < 0.01);
+  assert.equal(ctrlSoc.triggerSocialAction('p1', 'bonk'), false, 'Expected unified 3s social cooldown to block other social action');
+  assert.ok(b.rootTimer >= 0.6, 'Expected jambak rootTimer 0.65s');
+  assert.equal(b.heldItem?.id, 777, 'Target must NOT drop heldItem on grab');
+
+  stepFor(ctrlSoc, 3.1);
+  assert.equal(ctrlSoc.triggerSocialAction('p1', 'bonk'), true);
+  assert.ok(b.stunTimer >= 0.75, 'Expected bonk stunTimer 0.8s');
+  assert.equal(b.heldItem?.id, 777, 'Target must NOT drop heldItem on bonk');
+
+  stepFor(ctrlSoc, 3.1);
+  const bxBefore = b.x;
+  assert.equal(ctrlSoc.triggerSocialAction('p1', 'shove'), true);
+  stepFor(ctrlSoc, 0.2);
+  assert.ok(b.x > bxBefore + 0.5, 'Expected shove to move target ~0.5 tile (0.8 units)');
+  assert.equal(b.heldItem?.id, 777, 'Target must NOT drop heldItem on shove');
+
+  // Power-up spawn & pickup
+  const floorIdx = ctrlSoc.sim.tiles.findIndex((t) => t.type === TILE_TYPE.FLOOR);
+  const pu = ctrlSoc.spawnPowerUp('speed_boots', floorIdx);
+  assert.ok(pu, 'Expected power-up spawned');
+  a.x = pu.x; a.z = pu.z;
+  ctrlSoc.step(0.05);
+  assert.ok(a.speedBoostTimer > 7.5, 'Expected speed_boots buff granted on pickup');
+  console.log('   OK (target victory/defeat, emotes, unified 3s social CD, power-ups & 10/9 roster verified)');
 }
 
 console.log('\nALL TESTS PASSED!');

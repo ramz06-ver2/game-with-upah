@@ -10,7 +10,7 @@ export const INGREDIENTS = {
     cookMethod: 'pot',
     chopTime: 1.4,
     cookTime: 9.0,
-    burnTime: 10.0,
+    burnTime: 11.5,
   },
   onion: {
     id: 'onion',
@@ -21,7 +21,7 @@ export const INGREDIENTS = {
     cookMethod: 'pot',
     chopTime: 1.4,
     cookTime: 9.0,
-    burnTime: 10.0,
+    burnTime: 11.5,
   },
   lettuce: {
     id: 'lettuce',
@@ -43,7 +43,7 @@ export const INGREDIENTS = {
     cookMethod: 'pan',
     chopTime: 1.5,
     cookTime: 8.5,
-    burnTime: 9.5,
+    burnTime: 11.0,
   },
   bun: {
     id: 'bun',

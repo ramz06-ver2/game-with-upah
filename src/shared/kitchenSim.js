@@ -19,14 +19,35 @@ export const DASH_SPEED = 14.5;
 export const DASH_DURATION = 0.16;
 export const DASH_COOLDOWN = 1.05;
 export const ACTION_COOLDOWN = 0.18;
-const WASH_TIME = 1.75;
+export const EMOTE_COOLDOWN = +(DASH_COOLDOWN * 0.8).toFixed(3); // 0.84s (80% of dash)
+export const EMOTE_DURATION = 2.1;
+export const EMOTE_TYPES = ['angry', 'cry', 'happy', 'cool', 'fire', 'panic'];
+export const SOCIAL_COOLDOWN = 3.0; // Shared unified cooldown for grab/shove/bonk
+export const JAMBAK_DURATION = 0.65;
+export const STUN_DURATION = 0.8;
+export const THROW_TEAMMATE_DIST = TILE * 0.5; // 0.5 tile (0.8 world units)
+export const BURN_DANGER_SECS = 5.5;
+export const WASH_TIME = 1.75;
+export const SPEED_BOOTS_DURATION = 8.0;
+export const SHARP_KNIFE_DURATION = 10.0;
 const MAX_ORDERS = 5;
 const PLATE_RETURN_DELAY = 5.2;
 const GRAVITY = 19.0;
 const CLIENT_CTRL_TIMEOUT = 0.6;
 
 export const CHEF_COLORS = ['#ff5c5c', '#3b82f6', '#10b981', '#f59e0b'];
-export const DEFAULT_CHEF_STYLES = ['chef_classic', 'chef_pastry', 'chef_wok', 'chef_barista'];
+export const DEFAULT_CHEF_STYLES = [
+  'chef_classic',
+  'chef_pastry',
+  'chef_wok',
+  'chef_barista',
+  'chef_hebat',
+  'chef_partner',
+  'chef_nusantara',
+  'chef_kenji',
+  'chef_luna',
+  'chef_bima',
+];
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -74,7 +95,8 @@ export function resolveChefCollisions(chef, tiles, cols, rows) {
 
 // Exported chef movement + dash step helper (reused identically by Client-Side Prediction!)
 export function stepChefMotion(chef, dt, tiles, cols, rows) {
-  chef.dashCooldown = Math.max(0, (chef.dashCooldown || 0) - dt);
+  const hasBoots = (chef.speedBoostTimer || 0) > 0;
+  chef.dashCooldown = Math.max(0, (chef.dashCooldown || 0) - dt * (hasBoots ? 1.5 : 1.0));
 
   let mx = chef.input?.moveX || 0;
   let mz = chef.input?.moveZ || 0;
@@ -84,13 +106,14 @@ export function stepChefMotion(chef, dt, tiles, cols, rows) {
     mz /= mag;
   }
 
+  const speedMult = hasBoots ? 1.35 : 1.0;
   if (chef.dashTimer > 0) {
     chef.dashTimer = Math.max(0, chef.dashTimer - dt);
-    chef.vx = chef.dashDirX * DASH_SPEED;
-    chef.vz = chef.dashDirZ * DASH_SPEED;
+    chef.vx = chef.dashDirX * DASH_SPEED * (hasBoots ? 1.15 : 1.0);
+    chef.vz = chef.dashDirZ * DASH_SPEED * (hasBoots ? 1.15 : 1.0);
   } else {
-    const targetVx = mx * MOVE_SPEED;
-    const targetVz = mz * MOVE_SPEED;
+    const targetVx = mx * MOVE_SPEED * speedMult;
+    const targetVz = mz * MOVE_SPEED * speedMult;
     const blend = 1 - Math.exp(-dt * 18);
     chef.vx += (targetVx - chef.vx) * blend;
     chef.vz += (targetVz - chef.vz) * blend;
@@ -111,7 +134,7 @@ export function stepChefMotion(chef, dt, tiles, cols, rows) {
 
 // Exported split chef-to-chef separation helper for Guest Client-Side Prediction
 export function separateChefFromOthers(chef, others, tiles, cols, rows) {
-  if (!chef || chef.chopping || !others || others.length === 0) return;
+  if (!chef || chef.chopping || chef.washing || !others || others.length === 0) return;
   const skipDistSq = (TILE * 3.5) * (TILE * 3.5);
   const minDist = CHEF_RADIUS * 1.85;
   let moved = false;
@@ -125,8 +148,8 @@ export function separateChefFromOthers(chef, others, tiles, cols, rows) {
     if (distSq < minDist * minDist && distSq > 1e-8) {
       const d = Math.sqrt(distSq);
       const overlap = minDist - d;
-      // Full push away from immovable chopping chef; 50% split when both mobile
-      const ratio = other.chopping ? 1.0 : 0.5;
+      // Full push away from immovable chopping/washing chef; 50% split when both mobile
+      const ratio = other.chopping || other.washing ? 1.0 : 0.5;
       chef.x += (dx / d) * overlap * ratio;
       chef.z += (dz / d) * overlap * ratio;
       moved = true;
@@ -168,11 +191,14 @@ export function findTargetTileIndex(chef, tiles, cols, rows) {
 
 export function createKitchenSim(levelId, playerList = [], options = {}) {
   const levelDef = LEVEL_MAP[levelId] || LEVEL_MAP.bistro_sunlit;
-  const { rows, cols, tiles } = parseLevelGrid(levelDef);
+  const difficultyMode = options.difficulty === 'hard' ? 'hard' : 'normal';
+  const isTutorial = Boolean(options.tutorial);
+  const { rows, cols, tiles } = parseLevelGrid(levelDef, isTutorial ? 'normal' : difficultyMode);
   const rng = options.rng || Math.random;
 
   let nextItemId = 1;
   let nextOrderId = 1;
+  let nextPowerUpId = 1;
 
   function makeItem(spec) {
     return { id: nextItemId++, ...spec };
@@ -193,6 +219,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       ingredients: [],
       cookProgress: 0,
       burnProgress: 0,
+      burnTimeTotal: 0,
+      burnTimeLeft: 0,
       burned: false,
       warned: false,
     });
@@ -251,8 +279,20 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       chopping: false,
       choppingTileIndex: -1,
       washing: false,
+      washingTileIndex: -1,
       spraying: false,
       chopTickTimer: 0,
+      emoteCooldown: 0,
+      activeEmote: null,
+      emoteTimer: 0,
+      socialCooldown: 0,
+      rootTimer: 0,
+      stunTimer: 0,
+      knockbackTimer: 0,
+      knockbackVx: 0,
+      knockbackVz: 0,
+      speedBoostTimer: 0,
+      sharpKnifeTimer: 0,
       input: { moveX: 0, moveZ: 0, workHold: false },
       actionAnim: 0, // brief pop on interact/throw
       throwAnim: 0,
@@ -261,12 +301,24 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     };
   });
 
-  const isTutorial = Boolean(options.tutorial);
   const tutorialQueue = isTutorial ? [...levelDef.recipes] : [];
+  const defaultTargets = levelDef.targetOrders || { normal: 8, hard: 12 };
+  const orderTarget = isTutorial
+    ? tutorialQueue.length
+    : typeof options.orderTarget === 'number' && options.orderTarget > 0
+      ? Math.round(options.orderTarget)
+      : defaultTargets[difficultyMode] || 8;
+  const durationScale = !isTutorial && difficultyMode === 'hard' ? 0.8 : 1.0;
+  const orderTimeScale = !isTutorial && difficultyMode === 'hard' ? 0.8 : 1.0;
+  const orderIntervalScale = !isTutorial && difficultyMode === 'hard' ? 0.82 : 1.0;
+  const durationTotal = Math.round(levelDef.duration * durationScale);
 
   const sim = {
     levelId: levelDef.id,
     levelDef,
+    difficulty: difficultyMode,
+    orderTarget,
+    victory: false,
     isTutorial,
     tutorialQueue,
     tutorialIndex: 0,
@@ -278,10 +330,13 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     orders: [],
     floorItems: [], // { x, z, item }
     projectiles: [], // { id, x, y, z, vx, vy, vz, item, ownerId, age }
+    powerUps: [], // { id, type: 'speed_boots'|'sharp_knife', x, z, ttl }
+    powerUpSpawnTimer: 16.0,
     pendingPlates: [], // countdown timers
     events: [],
     time: 0,
-    timeLeft: levelDef.duration,
+    timeLeft: durationTotal,
+    durationTotal,
     score: 0,
     combo: 0,
     servedCount: 0,
@@ -301,6 +356,68 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
   function tileAt(col, row) {
     if (col < 0 || col >= cols || row < 0 || row >= rows) return null;
     return tiles[row * cols + col];
+  }
+
+  // A solid tile is only reachable by chefs if at least one orthogonal neighbor is FLOOR
+  function isTileReachable(tile) {
+    if (!tile) return false;
+    const n1 = tileAt(tile.col + 1, tile.row);
+    const n2 = tileAt(tile.col - 1, tile.row);
+    const n3 = tileAt(tile.col, tile.row + 1);
+    const n4 = tileAt(tile.col, tile.row - 1);
+    return (
+      (n1 && n1.type === TILE_TYPE.FLOOR) ||
+      (n2 && n2.type === TILE_TYPE.FLOOR) ||
+      (n3 && n3.type === TILE_TYPE.FLOOR) ||
+      (n4 && n4.type === TILE_TYPE.FLOOR)
+    );
+  }
+
+  function findPlateReturnTile() {
+    const primary = tiles.find((t) => t.type === TILE_TYPE.PLATE_RETURN && !t.item && isTileReachable(t));
+    if (primary) return primary;
+    const anchor = tiles.find((t) => t.type === TILE_TYPE.PLATE_RETURN) || { x: 0, z: 0 };
+    let best = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      if (t.type !== TILE_TYPE.COUNTER || t.item || t.fire > 0) continue;
+      if (!isTileReachable(t)) continue;
+      const d = Math.hypot(t.x - anchor.x, t.z - anchor.z);
+      if (d < bestDist) {
+        bestDist = d;
+        best = t;
+      }
+    }
+    return best;
+  }
+
+  function spawnFloorPowerUp(forcedType = null, forcedTileIdx = null) {
+    if (sim.isTutorial || sim.powerUps.length >= 2) return null;
+    let tile = null;
+    if (typeof forcedTileIdx === 'number' && tiles[forcedTileIdx]?.type === TILE_TYPE.FLOOR) {
+      tile = tiles[forcedTileIdx];
+    } else {
+      const candidates = [];
+      for (let i = 0; i < tiles.length; i++) {
+        const t = tiles[i];
+        if (t.type !== TILE_TYPE.FLOOR || t.fire > 0) continue;
+        const tooCloseToChef = sim.chefs.some((c) => Math.hypot(c.x - t.x, c.z - t.z) < TILE * 1.1);
+        const tooCloseToPU = sim.powerUps.some((p) => Math.hypot(p.x - t.x, p.z - t.z) < TILE * 1.8);
+        if (!tooCloseToChef && !tooCloseToPU) candidates.push(t);
+      }
+      if (candidates.length === 0) return null;
+      tile = candidates[Math.floor(rng() * candidates.length)];
+    }
+    const type = forcedType === 'speed_boots' || forcedType === 'sharp_knife'
+      ? forcedType
+      : rng() < 0.5
+        ? 'speed_boots'
+        : 'sharp_knife';
+    const pu = { id: nextPowerUpId++, type, x: tile.x, z: tile.z, ttl: 18.0 };
+    sim.powerUps.push(pu);
+    emit('powerup_spawn', { id: pu.id, kind: type, x: tile.x, z: tile.z });
+    return pu;
   }
 
   function tileIndexOf(tile) {
@@ -324,20 +441,21 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     const recipeId = forcedRecipeId || pool[Math.floor(rng() * pool.length)];
     const recipe = RECIPES[recipeId];
     if (!recipe) return;
+    const effectiveLimit = Math.max(30, Math.round(recipe.timeLimit * orderTimeScale));
     const order = {
       id: nextOrderId++,
       recipeId,
       name: recipe.name,
       shortName: recipe.shortName,
       points: recipe.points,
-      timeLeft: recipe.timeLimit,
-      timeLimit: recipe.timeLimit,
+      timeLeft: effectiveLimit,
+      timeLimit: effectiveLimit,
       icons: recipe.icons,
       kind: recipe.kind,
       badgeGradient: recipe.badgeGradient,
     };
     sim.orders.push(order);
-    emit('order_new', { orderId: order.id, recipeId });
+    emit('order_new', { orderId: order.id, recipeId, kind: recipe.kind });
   }
 
   // Tutorial spawns 1 dish at a time; Normal mode starts with 2 orders
@@ -415,10 +533,28 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         sim.tutorialIndex += 1;
         if (sim.tutorialIndex >= sim.tutorialQueue.length) {
           sim.gameOver = true;
-          emit('game_over', { score: sim.score, stars: 3, tutorialComplete: true });
+          sim.victory = true;
+          emit('game_over', {
+            victory: true,
+            score: sim.score,
+            stars: 3,
+            servedCount: sim.servedCount,
+            orderTarget: sim.orderTarget,
+            tutorialComplete: true,
+          });
         } else {
           spawnOrder(sim.tutorialQueue[sim.tutorialIndex]);
         }
+      } else if (sim.servedCount >= sim.orderTarget) {
+        sim.gameOver = true;
+        sim.victory = true;
+        emit('game_over', {
+          victory: true,
+          score: sim.score,
+          stars: getStarRating(),
+          servedCount: sim.servedCount,
+          orderTarget: sim.orderTarget,
+        });
       } else if (sim.orders.length < 2) {
         spawnOrder();
       }
@@ -433,9 +569,17 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
 
   function handleInteract(chef) {
     if (sim.gameOver || sim.paused) return;
-    // Strict Chopping Lock + 180ms Action Cooldown to prevent spam/double-swap loops
-    if (chef.chopping || chef.choppingTileIndex >= 0 || chef.actionCooldown > 0) return;
-    chef.washing = false;
+    // Strict Chopping/Washing Lock + Stun + 180ms Action Cooldown to prevent spam/double-swap loops
+    if (
+      chef.chopping ||
+      chef.choppingTileIndex >= 0 ||
+      chef.washing ||
+      chef.washingTileIndex >= 0 ||
+      chef.stunTimer > 0 ||
+      chef.actionCooldown > 0
+    ) {
+      return;
+    }
     updateTargetTile(chef);
 
     const tile = chef.targetTileIndex >= 0 ? tiles[chef.targetTileIndex] : null;
@@ -499,6 +643,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           held.ingredients = [];
           held.cookProgress = 0;
           held.burnProgress = 0;
+          held.burnTimeTotal = 0;
+          held.burnTimeLeft = 0;
           held.burned = false;
           held.warned = false;
           chef.actionAnim = 1;
@@ -527,6 +673,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         if (onTile.cookProgress >= 1) {
           onTile.cookProgress = Math.max(0.15, onTile.cookProgress * 0.55);
           onTile.burnProgress = 0;
+          onTile.burnTimeTotal = 0;
+          onTile.burnTimeLeft = 0;
           onTile.warned = false;
         }
         chef.heldItem = null;
@@ -552,6 +700,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         onTile.ingredients = [];
         onTile.cookProgress = 0;
         onTile.burnProgress = 0;
+        onTile.burnTimeTotal = 0;
+        onTile.burnTimeLeft = 0;
         onTile.burned = false;
         onTile.warned = false;
         chef.actionAnim = 1;
@@ -567,6 +717,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         held.ingredients = [];
         held.cookProgress = 0;
         held.burnProgress = 0;
+        held.burnTimeTotal = 0;
+        held.burnTimeLeft = 0;
         held.burned = false;
         held.warned = false;
         chef.actionAnim = 1;
@@ -640,7 +792,16 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
 
   function handleThrow(chef) {
     if (sim.gameOver || sim.paused) return;
-    if (chef.chopping || chef.choppingTileIndex >= 0 || chef.actionCooldown > 0) return;
+    if (
+      chef.chopping ||
+      chef.choppingTileIndex >= 0 ||
+      chef.washing ||
+      chef.washingTileIndex >= 0 ||
+      chef.stunTimer > 0 ||
+      chef.actionCooldown > 0
+    ) {
+      return;
+    }
     if (!chef.heldItem) return;
     if (chef.heldItem.kind !== 'ingredient') return; // Only throw ingredients like Overcooked 2!
     chef.actionCooldown = ACTION_COOLDOWN;
@@ -670,6 +831,24 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     if (!tile) return;
     chef.chopping = true;
     chef.choppingTileIndex = tileIdx;
+    chef.washing = false;
+    chef.washingTileIndex = -1;
+    chef.targetTileIndex = tileIdx;
+    chef.vx = 0;
+    chef.vz = 0;
+    chef.speed = 0;
+    chef.dashTimer = 0;
+    chef.rot = Math.atan2(tile.x - chef.x, tile.z - chef.z);
+    chef.chopTickTimer = 0;
+  }
+
+  function startWashingLock(chef, tileIdx) {
+    const tile = tiles[tileIdx];
+    if (!tile) return;
+    chef.washing = true;
+    chef.washingTileIndex = tileIdx;
+    chef.chopping = false;
+    chef.choppingTileIndex = -1;
     chef.targetTileIndex = tileIdx;
     chef.vx = 0;
     chef.vz = 0;
@@ -681,7 +860,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
 
   function handleWorkPress(chef) {
     if (sim.gameOver || sim.paused) return;
-    if (chef.chopping || chef.choppingTileIndex >= 0) return;
+    if (chef.chopping || chef.choppingTileIndex >= 0 || chef.washing || chef.washingTileIndex >= 0 || chef.stunTimer > 0) return;
     updateTargetTile(chef);
     const tile = chef.targetTileIndex >= 0 ? tiles[chef.targetTileIndex] : null;
 
@@ -702,7 +881,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       return;
     }
 
-    // If facing dirty plate in sink -> washing happens while held
+    // Strict Washing Lock: pressing E on a dirty plate in sink locks & washes automatically until clean!
     if (
       !chef.heldItem &&
       tile &&
@@ -711,6 +890,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       tile.item.kind === 'plate' &&
       tile.item.dirty
     ) {
+      startWashingLock(chef, chef.targetTileIndex);
       return;
     }
 
@@ -722,13 +902,115 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
 
   function handleDash(chef) {
     if (sim.gameOver || sim.paused) return;
-    if (chef.chopping || chef.choppingTileIndex >= 0) return;
+    if (
+      chef.chopping ||
+      chef.choppingTileIndex >= 0 ||
+      chef.washing ||
+      chef.washingTileIndex >= 0 ||
+      chef.stunTimer > 0 ||
+      chef.rootTimer > 0
+    ) {
+      return;
+    }
     if (chef.dashCooldown > 0) return;
     chef.dashTimer = DASH_DURATION;
     chef.dashCooldown = DASH_COOLDOWN;
     chef.dashDirX = Math.sin(chef.rot);
     chef.dashDirZ = Math.cos(chef.rot);
     emit('dash', { x: chef.x, z: chef.z, chefId: chef.id });
+  }
+
+  function triggerEmote(chefId, emoteId) {
+    if (sim.gameOver || sim.paused) return false;
+    if (!EMOTE_TYPES.includes(emoteId)) return false;
+    const chef = findChef(chefId);
+    if (!chef || chef.emoteCooldown > 0) return false;
+    chef.emoteCooldown = EMOTE_COOLDOWN;
+    chef.activeEmote = emoteId;
+    chef.emoteTimer = EMOTE_DURATION;
+    emit('emote', { chefId: chef.id, emoteId, x: chef.x, z: chef.z });
+    return true;
+  }
+
+  function findSocialTarget(attacker) {
+    const fx = Math.sin(attacker.rot);
+    const fz = Math.cos(attacker.rot);
+    const maxDist = TILE * 1.45;
+    let best = null;
+    let bestScore = Infinity;
+    for (let i = 0; i < sim.chefs.length; i++) {
+      const other = sim.chefs[i];
+      if (!other || other.id === attacker.id) continue;
+      const dx = other.x - attacker.x;
+      const dz = other.z - attacker.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > maxDist) continue;
+      const dot = dist > 0.01 ? (dx * fx + dz * fz) / dist : 1;
+      const score = dist - dot * 0.45;
+      if (score < bestScore) {
+        bestScore = score;
+        best = other;
+      }
+    }
+    return best;
+  }
+
+  function triggerSocialAction(chefId, kind) {
+    if (sim.gameOver || sim.paused) return false;
+    if (kind !== 'grab' && kind !== 'shove' && kind !== 'bonk') return false;
+    const chef = findChef(chefId);
+    if (!chef) return false;
+    if (
+      chef.socialCooldown > 0 ||
+      chef.stunTimer > 0 ||
+      chef.chopping ||
+      chef.choppingTileIndex >= 0 ||
+      chef.washing ||
+      chef.washingTileIndex >= 0
+    ) {
+      return false;
+    }
+    const target = findSocialTarget(chef);
+    if (!target) return false;
+
+    // Unified 3.0s cooldown shared across grab, shove, and bonk!
+    chef.socialCooldown = SOCIAL_COOLDOWN;
+    chef.actionAnim = 1;
+    // IMPORTANT: Never drop or modify target.heldItem!
+    if (kind === 'grab') {
+      target.rootTimer = Math.max(target.rootTimer || 0, JAMBAK_DURATION);
+      target.vx = 0;
+      target.vz = 0;
+      target.speed = 0;
+      target.dashTimer = 0;
+      emit('social_grab', { chefId: chef.id, targetId: target.id, x: target.x, z: target.z });
+    } else if (kind === 'shove') {
+      const pushDur = 0.16;
+      const fx = Math.sin(chef.rot);
+      const fz = Math.cos(chef.rot);
+      target.knockbackTimer = pushDur;
+      target.knockbackVx = fx * (THROW_TEAMMATE_DIST / pushDur);
+      target.knockbackVz = fz * (THROW_TEAMMATE_DIST / pushDur);
+      target.chopping = false;
+      target.choppingTileIndex = -1;
+      target.washing = false;
+      target.washingTileIndex = -1;
+      target.dashTimer = 0;
+      target.throwAnim = 1;
+      emit('social_shove', { chefId: chef.id, targetId: target.id, x: target.x, z: target.z });
+    } else if (kind === 'bonk') {
+      target.stunTimer = Math.max(target.stunTimer || 0, STUN_DURATION);
+      target.chopping = false;
+      target.choppingTileIndex = -1;
+      target.washing = false;
+      target.washingTileIndex = -1;
+      target.vx = 0;
+      target.vz = 0;
+      target.speed = 0;
+      target.dashTimer = 0;
+      emit('social_bonk', { chefId: chef.id, targetId: target.id, x: target.x, z: target.z });
+    }
+    return true;
   }
 
   function isClientControlled(chef) {
@@ -749,8 +1031,16 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
 
     if (seq !== null) chef.clientSeq = seq;
 
-    // While strictly locked chopping, keep Host's lock position/rot authoritative
-    if (chef.chopping || chef.choppingTileIndex >= 0) {
+    // While strictly locked chopping/washing or controlled by social effect, keep Host authoritative
+    if (
+      chef.chopping ||
+      chef.choppingTileIndex >= 0 ||
+      chef.washing ||
+      chef.washingTileIndex >= 0 ||
+      chef.stunTimer > 0 ||
+      chef.rootTimer > 0 ||
+      chef.knockbackTimer > 0
+    ) {
       chef.clientCtrlAt = sim.time;
       return true;
     }
@@ -923,7 +1213,14 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       sim.timeLeft = Math.max(0, sim.timeLeft - dt);
       if (sim.timeLeft <= 0) {
         sim.gameOver = true;
-        emit('game_over', { score: sim.score, stars: getStarRating() });
+        sim.victory = false;
+        emit('game_over', {
+          victory: false,
+          score: sim.score,
+          stars: 0,
+          servedCount: sim.servedCount,
+          orderTarget: sim.orderTarget,
+        });
         return;
       }
 
@@ -931,7 +1228,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       sim.orderTimer -= dt;
       if (sim.orderTimer <= 0) {
         spawnOrder();
-        sim.orderTimer = levelDef.orderInterval * (sim.timeLeft < 60 ? 0.85 : 1.0);
+        sim.orderTimer = levelDef.orderInterval * orderIntervalScale * (sim.timeLeft < 60 ? 0.85 : 1.0);
       }
 
       for (let i = sim.orders.length - 1; i >= 0; i--) {
@@ -946,30 +1243,84 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           emit('order_expire', { orderId: o.id, penalty });
         }
       }
+
+      // 2b. Floor power-up spawning & expiry
+      sim.powerUpSpawnTimer -= dt;
+      if (sim.powerUpSpawnTimer <= 0) {
+        spawnFloorPowerUp();
+        sim.powerUpSpawnTimer = 20.0 + rng() * 6.0;
+      }
+      for (let i = sim.powerUps.length - 1; i >= 0; i--) {
+        sim.powerUps[i].ttl -= dt;
+        if (sim.powerUps[i].ttl <= 0) sim.powerUps.splice(i, 1);
+      }
     }
 
-    // 3. Pending dirty plate returns
+    // 3. Pending dirty plate returns (ONLY onto reachable tiles — never corner traps!)
     for (let i = sim.pendingPlates.length - 1; i >= 0; i--) {
       sim.pendingPlates[i] -= dt;
       if (sim.pendingPlates[i] <= 0) {
-        const retTile = tiles.find((t) => t.type === TILE_TYPE.PLATE_RETURN && !t.item) || tiles.find((t) => t.type === TILE_TYPE.COUNTER && !t.item);
+        const retTile = findPlateReturnTile();
         if (retTile) {
           retTile.item = makePlate(true);
           sim.pendingPlates.splice(i, 1);
           emit('plate_return', { x: retTile.x, z: retTile.z });
         } else {
-          sim.pendingPlates[i] = 1.0; // wait for empty spot
+          sim.pendingPlates[i] = 1.0; // wait for reachable empty spot
         }
       }
     }
 
-    // 4. Chefs movement, strict chopping lock, dash, washing, fire extinguishing
+    // 4. Chefs movement, strict chopping/washing locks, dash, social effects, buffs, fire extinguishing
     for (const chef of sim.chefs) {
       chef.actionAnim = Math.max(0, chef.actionAnim - dt * 5);
       chef.throwAnim = Math.max(0, chef.throwAnim - dt * 4);
       chef.actionCooldown = Math.max(0, chef.actionCooldown - dt);
-      chef.washing = false;
+      chef.emoteCooldown = Math.max(0, (chef.emoteCooldown || 0) - dt);
+      chef.socialCooldown = Math.max(0, (chef.socialCooldown || 0) - dt);
+      chef.rootTimer = Math.max(0, (chef.rootTimer || 0) - dt);
+      chef.stunTimer = Math.max(0, (chef.stunTimer || 0) - dt);
+      chef.speedBoostTimer = Math.max(0, (chef.speedBoostTimer || 0) - dt);
+      chef.sharpKnifeTimer = Math.max(0, (chef.sharpKnifeTimer || 0) - dt);
+      if (chef.emoteTimer > 0) {
+        chef.emoteTimer = Math.max(0, chef.emoteTimer - dt);
+        if (chef.emoteTimer <= 0) chef.activeEmote = null;
+      }
       chef.spraying = false;
+
+      // Power-up auto pickup when walking across floor power-up
+      for (let pi = sim.powerUps.length - 1; pi >= 0; pi--) {
+        const pu = sim.powerUps[pi];
+        if (Math.hypot(chef.x - pu.x, chef.z - pu.z) <= 0.78) {
+          if (pu.type === 'speed_boots') chef.speedBoostTimer = SPEED_BOOTS_DURATION;
+          else chef.sharpKnifeTimer = SHARP_KNIFE_DURATION;
+          emit('powerup_pickup', { chefId: chef.id, kind: pu.type, x: pu.x, z: pu.z });
+          sim.powerUps.splice(pi, 1);
+        }
+      }
+
+      // Social knockback (lempar teman 0.5 tile) takes priority
+      if (chef.knockbackTimer > 0) {
+        chef.knockbackTimer = Math.max(0, chef.knockbackTimer - dt);
+        chef.x += chef.knockbackVx * dt;
+        chef.z += chef.knockbackVz * dt;
+        chef.speed = Math.hypot(chef.knockbackVx, chef.knockbackVz);
+        resolveChefCollisions(chef, tiles, cols, rows);
+        updateTargetTile(chef);
+        continue;
+      }
+
+      // Stun (pukul 0.8s) or Root (jambak 0.65s) blocks motion cleanly without dropping held item
+      if (chef.stunTimer > 0 || chef.rootTimer > 0) {
+        chef.vx = 0;
+        chef.vz = 0;
+        chef.speed = 0;
+        chef.dashTimer = 0;
+        chef.dashCooldown = Math.max(0, (chef.dashCooldown || 0) - dt);
+        continue;
+      }
+
+      const workMult = chef.sharpKnifeTimer > 0 ? 2.0 : 1.0;
 
       // Strict Chopping Lock: chef stays completely locked at board until ingredient finishes chopping!
       if (chef.choppingTileIndex >= 0) {
@@ -983,6 +1334,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           INGREDIENTS[cTile.item.type]?.choppable
         ) {
           chef.chopping = true;
+          chef.washing = false;
           chef.targetTileIndex = chef.choppingTileIndex;
           chef.vx = 0;
           chef.vz = 0;
@@ -992,8 +1344,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           chef.rot = Math.atan2(cTile.x - chef.x, cTile.z - chef.z);
 
           const def = INGREDIENTS[cTile.item.type];
-          cTile.item.chopProgress = Math.min(1, cTile.item.chopProgress + dt / def.chopTime);
-          chef.chopTickTimer -= dt;
+          cTile.item.chopProgress = Math.min(1, cTile.item.chopProgress + (dt * workMult) / def.chopTime);
+          chef.chopTickTimer -= dt * workMult;
           if (chef.chopTickTimer <= 0) {
             chef.chopTickTimer = 0.22;
             emit('chop_hit', { x: cTile.x, z: cTile.z, ingredient: cTile.item.type });
@@ -1011,10 +1363,52 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         }
       }
 
+      // Strict Washing Lock: same UX as chopping!
+      if (chef.washingTileIndex >= 0) {
+        const wTile = tiles[chef.washingTileIndex];
+        if (
+          wTile &&
+          wTile.type === TILE_TYPE.SINK &&
+          wTile.item &&
+          wTile.item.kind === 'plate' &&
+          wTile.item.dirty
+        ) {
+          chef.washing = true;
+          chef.chopping = false;
+          chef.targetTileIndex = chef.washingTileIndex;
+          chef.vx = 0;
+          chef.vz = 0;
+          chef.speed = 0;
+          chef.dashTimer = 0;
+          chef.dashCooldown = Math.max(0, chef.dashCooldown - dt);
+          chef.rot = Math.atan2(wTile.x - chef.x, wTile.z - chef.z);
+
+          wTile.item.washProgress = Math.min(1, wTile.item.washProgress + (dt * workMult) / WASH_TIME);
+          chef.chopTickTimer -= dt * workMult;
+          if (chef.chopTickTimer <= 0) {
+            chef.chopTickTimer = 0.35;
+            emit('wash_tick', { x: wTile.x, z: wTile.z });
+          }
+          if (wTile.item.washProgress >= 1) {
+            wTile.item.dirty = false;
+            wTile.item.contents = [];
+            chef.washing = false;
+            chef.washingTileIndex = -1;
+            emit('wash_done', { x: wTile.x, z: wTile.z });
+          }
+          continue;
+        } else {
+          chef.washing = false;
+          chef.washingTileIndex = -1;
+        }
+      }
+
       chef.chopping = false;
+      chef.washing = false;
       if (isClientControlled(chef)) {
         // Client-authoritative movement: keep dash timers synced & gently coast between 22 Hz reports
-        chef.dashCooldown = Math.max(0, (chef.dashCooldown || 0) - dt);
+        const hasBoots = chef.speedBoostTimer > 0;
+        chef.dashCooldown = Math.max(0, (chef.dashCooldown || 0) - dt * (hasBoots ? 1.5 : 1.0));
         chef.dashTimer = Math.max(0, (chef.dashTimer || 0) - dt);
         const age = sim.time - chef.clientCtrlAt;
         const fade = age < 0.12 ? 1 : Math.max(0, 1 - (age - 0.12) / 0.15);
@@ -1062,31 +1456,29 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           INGREDIENTS[tile.item.type]?.choppable
         ) {
           startChoppingLock(chef, chef.targetTileIndex);
-        } else if (tile && tile.type === TILE_TYPE.SINK && tile.item && tile.item.kind === 'plate' && tile.item.dirty) {
-          chef.washing = true;
-          tile.item.washProgress = Math.min(1, tile.item.washProgress + dt / WASH_TIME);
-          chef.chopTickTimer -= dt;
-          if (chef.chopTickTimer <= 0) {
-            chef.chopTickTimer = 0.35;
-            emit('wash_tick', { x: tile.x, z: tile.z });
-          }
-          if (tile.item.washProgress >= 1) {
-            tile.item.dirty = false;
-            tile.item.contents = [];
-            emit('wash_done', { x: tile.x, z: tile.z });
-          }
+        } else if (
+          !chef.heldItem &&
+          tile &&
+          tile.type === TILE_TYPE.SINK &&
+          tile.item &&
+          tile.item.kind === 'plate' &&
+          tile.item.dirty
+        ) {
+          startWashingLock(chef, chef.targetTileIndex);
         }
       }
     }
 
-    // Distance-based chef-to-chef separation (skip far chefs > 3.5 tiles & keep locked chopping chefs immovable!)
+    // Distance-based chef-to-chef separation (skip far chefs > 3.5 tiles & keep locked chopping/washing chefs immovable!)
     const skipDistSq = (TILE * 3.5) * (TILE * 3.5);
     const minDist = CHEF_RADIUS * 1.85;
     for (let i = 0; i < sim.chefs.length; i++) {
       for (let j = i + 1; j < sim.chefs.length; j++) {
         const a = sim.chefs[i];
         const b = sim.chefs[j];
-        if (a.chopping && b.chopping) continue;
+        const aLocked = a.chopping || a.washing;
+        const bLocked = b.chopping || b.washing;
+        if (aLocked && bLocked) continue;
         const dx = b.x - a.x;
         const dz = b.z - a.z;
         const distSq = dx * dx + dz * dz;
@@ -1098,20 +1490,19 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           const nz = dz / d;
           const aRemote = isClientControlled(a);
           const bRemote = isClientControlled(b);
-          if (a.chopping) {
+          if (aLocked) {
             if (!bRemote) {
               b.x += nx * overlap;
               b.z += nz * overlap;
               resolveCollisions(b);
             }
-          } else if (b.chopping) {
+          } else if (bLocked) {
             if (!aRemote) {
               a.x -= nx * overlap;
               a.z -= nz * overlap;
               resolveCollisions(a);
             }
           } else {
-            // Split 50/50 push: each side resolves its own half without fighting client-reported positions
             const push = overlap * 0.5;
             if (!aRemote) {
               a.x -= nx * push;
@@ -1128,7 +1519,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       }
     }
 
-    // 5. Stoves cooking & burning + fire spreading
+    // 5. Stoves cooking & 2-phase burning (ancang-ancang + 5.5s danger) + fire spreading
     const cookMult = levelDef.cookSpeedMult || 1.0;
     for (const tile of tiles) {
       if (tile.type === TILE_TYPE.STOVE && tile.item && (tile.item.kind === 'pot' || tile.item.kind === 'pan')) {
@@ -1137,23 +1528,32 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         if (cw.ingredients.length > 0 && !cw.burned) {
           if (cw.cookProgress < 1) {
             const cTime = getCookTimeForItem(cw) / cookMult;
-            // Cook slower if pot isn't full yet, or full speed when full
             const fillFactor = cw.ingredients.length >= needed ? 1.0 : 0.45;
             cw.cookProgress = Math.min(1, cw.cookProgress + (dt / cTime) * fillFactor);
+            cw.burnTimeTotal = 0;
+            cw.burnTimeLeft = 0;
             if (cw.cookProgress >= 1) {
+              if (!sim.isTutorial && cw.ingredients.length >= needed) {
+                const bTime = getBurnTimeForItem(cw) / cookMult;
+                cw.burnTimeTotal = +bTime.toFixed(2);
+                cw.burnTimeLeft = +bTime.toFixed(2);
+              }
               emit('cook_done', { x: tile.x, z: tile.z, kind: cw.kind });
             }
           } else if (!sim.isTutorial) {
-            // Only start burning once fully filled and cooked (disabled in Tutorial so players can learn calmly)
+            // Only start burning once fully filled and cooked (disabled in Tutorial)
             if (cw.ingredients.length >= needed) {
               const bTime = getBurnTimeForItem(cw) / cookMult;
+              cw.burnTimeTotal = +bTime.toFixed(2);
               cw.burnProgress = Math.min(1, cw.burnProgress + dt / bTime);
-              if (cw.burnProgress > 0.45 && !cw.warned) {
+              cw.burnTimeLeft = +Math.max(0, bTime * (1 - cw.burnProgress)).toFixed(2);
+              if (cw.burnTimeLeft <= BURN_DANGER_SECS && !cw.warned) {
                 cw.warned = true;
-                emit('burn_warn', { x: tile.x, z: tile.z });
+                emit('burn_warn', { x: tile.x, z: tile.z, kind: cw.kind, timeLeft: cw.burnTimeLeft });
               }
               if (cw.burnProgress >= 1) {
                 cw.burned = true;
+                cw.burnTimeLeft = 0;
                 tile.fire = 1.0;
                 tile.fireSpreadTimer = 11.0;
                 emit('fire_start', { x: tile.x, z: tile.z });
@@ -1380,6 +1780,14 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         spraying: c.spraying,
         actionAnim: +c.actionAnim.toFixed(2),
         throwAnim: +c.throwAnim.toFixed(2),
+        activeEmote: c.activeEmote,
+        emoteTimer: +c.emoteTimer.toFixed(2),
+        emoteCooldown: +c.emoteCooldown.toFixed(2),
+        socialCooldown: +c.socialCooldown.toFixed(2),
+        rootTimer: +c.rootTimer.toFixed(2),
+        stunTimer: +c.stunTimer.toFixed(2),
+        speedBoostTimer: +c.speedBoostTimer.toFixed(2),
+        sharpKnifeTimer: +c.sharpKnifeTimer.toFixed(2),
       })),
     };
   }
@@ -1387,6 +1795,10 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
   function getSnapshot() {
     return {
       levelId: sim.levelId,
+      difficulty: sim.difficulty,
+      orderTarget: sim.orderTarget,
+      victory: sim.victory,
+      durationTotal: sim.durationTotal,
       isTutorial: sim.isTutorial,
       tutorialGuide: getTutorialGuide(),
       time: +sim.time.toFixed(2),
@@ -1432,6 +1844,14 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         spraying: c.spraying,
         actionAnim: +c.actionAnim.toFixed(2),
         throwAnim: +c.throwAnim.toFixed(2),
+        activeEmote: c.activeEmote,
+        emoteTimer: +c.emoteTimer.toFixed(2),
+        emoteCooldown: +c.emoteCooldown.toFixed(2),
+        socialCooldown: +c.socialCooldown.toFixed(2),
+        rootTimer: +c.rootTimer.toFixed(2),
+        stunTimer: +c.stunTimer.toFixed(2),
+        speedBoostTimer: +c.speedBoostTimer.toFixed(2),
+        sharpKnifeTimer: +c.sharpKnifeTimer.toFixed(2),
       })),
       // Only send dynamic tiles (items, fires, conveyor offset) to keep packets super lean
       tiles: tiles
@@ -1458,15 +1878,29 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         z: +p.z.toFixed(2),
         item: p.item,
       })),
+      powerUps: sim.powerUps.map((pu) => ({
+        id: pu.id,
+        type: pu.type,
+        x: +pu.x.toFixed(2),
+        z: +pu.z.toFixed(2),
+        ttl: +pu.ttl.toFixed(1),
+      })),
     };
   }
 
   function hasActivePoseMotion() {
-    return sim.chefs.some((c) => !c.chopping && (c.speed >= 0.05 || c.dashTimer > 0));
+    return sim.chefs.some(
+      (c) => !c.chopping && !c.washing && (c.speed >= 0.05 || c.dashTimer > 0 || c.knockbackTimer > 0)
+    );
   }
 
   function getPoseActionSig() {
-    return sim.chefs.map((c) => `${c.chopping ? 1 : 0}${c.washing ? 1 : 0}${c.spraying ? 1 : 0}`).join('|');
+    return sim.chefs
+      .map(
+        (c) =>
+          `${c.chopping ? 1 : 0}${c.washing ? 1 : 0}${c.spraying ? 1 : 0}${c.stunTimer > 0 ? 1 : 0}${c.rootTimer > 0 ? 1 : 0}${c.activeEmote || ''}`
+      )
+      .join('|');
   }
 
   return {
@@ -1475,6 +1909,9 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     setInput,
     applyClientState,
     triggerAction,
+    triggerEmote,
+    triggerSocialAction,
+    spawnPowerUp: spawnFloorPowerUp,
     getSnapshot,
     getPosePacket,
     getLiveChefs: () => sim.chefs,

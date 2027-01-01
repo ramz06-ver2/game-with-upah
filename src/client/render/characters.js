@@ -2,14 +2,41 @@
 // Expressive 3D faces (nose, glossy eyes + dual highlights, dynamic eyebrows, 4 3D mouths) + detailed outfits
 import * as THREE from 'three';
 
-export const CHEF_IDS = ['chef_classic', 'chef_pastry', 'chef_wok', 'chef_barista'];
-export const CUSTOMER_IDS = ['cust_office', 'cust_student', 'cust_grandma', 'cust_critic', 'cust_kid'];
+export const CHEF_IDS = [
+  'chef_classic',
+  'chef_pastry',
+  'chef_wok',
+  'chef_barista',
+  'chef_hebat',
+  'chef_partner',
+  'chef_nusantara',
+  'chef_kenji',
+  'chef_luna',
+  'chef_bima',
+];
+export const CUSTOMER_IDS = [
+  'cust_office',
+  'cust_student',
+  'cust_grandma',
+  'cust_critic',
+  'cust_kid',
+  'cust_budi',
+  'cust_sinta',
+  'cust_raka',
+  'cust_ratna',
+];
 
 export const CHEF_META = {
   chef_classic: { id: 'chef_classic', name: 'Koki Klasik', role: 'Head Chef', color: '#e06d44', emoji: '👨‍🍳' },
   chef_pastry: { id: 'chef_pastry', name: 'Koki Pastry', role: 'Baker Manis', color: '#ec4899', emoji: '🧁' },
   chef_wok: { id: 'chef_wok', name: 'Koki Wok', role: 'Enerjik', color: '#3b82f6', emoji: '🔥' },
   chef_barista: { id: 'chef_barista', name: 'Koki Barista', role: 'Modern', color: '#10b981', emoji: '☕' },
+  chef_hebat: { id: 'chef_hebat', name: 'KokiHebat', role: 'Executive Rose', color: '#F07B7B', emoji: '🌹' },
+  chef_partner: { id: 'chef_partner', name: 'Partner', role: 'Sous Chef Sky', color: '#5B9BD5', emoji: '🥣' },
+  chef_nusantara: { id: 'chef_nusantara', name: 'Nusantara', role: 'Rempah Batik', color: '#2E7D5B', emoji: '🌿' },
+  chef_kenji: { id: 'chef_kenji', name: 'Kenji', role: 'Master Sushi', color: '#3B4D85', emoji: '🍣' },
+  chef_luna: { id: 'chef_luna', name: 'Luna', role: 'Pastry Barista', color: '#9B7EDE', emoji: '🥐' },
+  chef_bima: { id: 'chef_bima', name: 'Bima', role: 'Grill Master', color: '#E86A33', emoji: '🥩' },
 };
 
 function mat(color, roughness = 0.65, metalness = 0.05) {
@@ -172,6 +199,18 @@ export function createExpressiveHead(opts = {}) {
   mouthGroup.add(mouthHappy, mouthNeutral, mouthHungry, mouthAngry);
   headGroup.add(mouthGroup);
 
+  // Anger vein mark on upper temple (visible when expr === 'angry')
+  const angerMark = new THREE.Group();
+  angerMark.position.set(0.24, 0.23, 0.24);
+  const angMat = new THREE.MeshBasicMaterial({ color: '#ff4242' });
+  angerMark.add(
+    new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.018, 0.018), angMat),
+    new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.07, 0.018), angMat)
+  );
+  angerMark.rotation.z = Math.PI / 4;
+  angerMark.visible = false;
+  headGroup.add(angerMark);
+
   headGroup.userData.faceRig = {
     leftEyeWrap,
     rightEyeWrap,
@@ -180,6 +219,7 @@ export function createExpressiveHead(opts = {}) {
     blushMat,
     baseBlushOpacity: blushOpacity,
     skepticalBrow,
+    angerMark,
     mouths: { happy: mouthHappy, neutral: mouthNeutral, hungry: mouthHungry, angry: mouthAngry },
   };
 
@@ -195,6 +235,7 @@ export function applyExpression(characterRoot, expr) {
   for (const k of Object.keys(rig.mouths)) {
     rig.mouths[k].visible = k === expr;
   }
+  if (rig.angerMark) rig.angerMark.visible = expr === 'angry';
 
   const baseY = 0.145;
   if (expr === 'happy') {
@@ -722,6 +763,293 @@ export function buildCharacterModel(id) {
     notebook.rotation.x = -0.5;
     base.leftArm.add(notebook);
     base.bodyGroup.add(scarf, scarfDrop);
+  } else if (id === 'chef_hebat') {
+    const matGold = mat('#e6b85c', 0.22, 0.85);
+    base = createBaseBody({ torsoColor: '#F07B7B', pantsColor: '#3a3438' });
+    head = createExpressiveHead({ skinColor: '#ffdbbe', eyebrowColor: '#5c3b28', eyelashes: true });
+    head.position.y = base.neckY + 0.34;
+    const hMat = mat('#6b422a', 0.7);
+    head.add(new THREE.Mesh(new THREE.SphereGeometry(0.375, 22, 18, 0, Math.PI * 2, 0, Math.PI * 0.58), hMat));
+    [-0.12, 0.02, 0.14].forEach((x) => {
+      const bang = new THREE.Mesh(new THREE.SphereGeometry(0.095, 12, 12), hMat);
+      bang.position.set(x, 0.22, 0.28);
+      head.add(bang);
+    });
+    const hat = new THREE.Group();
+    hat.position.y = 0.28;
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(0.31, 0.33, 0.24, 24), mat('#ffffff', 0.48));
+    band.position.y = 0.11;
+    hat.add(band);
+    const topPuff = new THREE.Mesh(new THREE.SphereGeometry(0.25, 18, 16), mat('#ffffff', 0.45));
+    topPuff.position.y = 0.35;
+    hat.add(topPuff);
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      const p = new THREE.Mesh(new THREE.SphereGeometry(0.155, 14, 12), mat('#ffffff', 0.45));
+      p.position.set(Math.cos(a) * 0.21, 0.31, Math.sin(a) * 0.21);
+      hat.add(p);
+    }
+    head.add(hat);
+    const scarf = new THREE.Mesh(new THREE.TorusGeometry(0.21, 0.045, 12, 24), mat('#d63636', 0.6));
+    scarf.rotation.x = Math.PI / 2;
+    scarf.position.y = base.neckY - 0.02;
+    base.bodyGroup.add(scarf);
+    for (let r = 0; r < 3; r++) {
+      [-0.075, 0.075].forEach((x) => {
+        const btn = new THREE.Mesh(new THREE.SphereGeometry(0.022, 10, 10), matGold);
+        btn.position.set(x, base.torsoY + 0.12 - r * 0.1, 0.25 + r * 0.01);
+        base.bodyGroup.add(btn);
+      });
+    }
+    const ladle = new THREE.Group();
+    const lh = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.42, 10), mat('#c98e54', 0.6));
+    lh.position.y = 0.14;
+    const lb = new THREE.Mesh(new THREE.SphereGeometry(0.075, 14, 12), mat('#c98e54', 0.6));
+    lb.scale.set(1, 0.6, 1);
+    lb.position.y = 0.35;
+    ladle.add(lh, lb);
+    ladle.position.set(0.03, -0.28, 0.08);
+    ladle.rotation.x = 0.7;
+    base.rightArm.add(ladle);
+  } else if (id === 'chef_partner') {
+    base = createBaseBody({ torsoColor: '#5B9BD5', pantsColor: '#2d3b4e' });
+    head = createExpressiveHead({ skinColor: '#ffdfc2', eyebrowColor: '#2e2522' });
+    head.position.y = base.neckY + 0.34;
+    const hMat = mat('#2e2522', 0.65);
+    head.add(new THREE.Mesh(new THREE.SphereGeometry(0.37, 20, 16, 0, Math.PI * 2, 0, Math.PI * 0.54), hMat));
+    const tuft = new THREE.Mesh(new THREE.SphereGeometry(0.11, 14, 12), hMat);
+    tuft.scale.set(1.2, 0.75, 1);
+    tuft.position.set(0.04, 0.26, 0.3);
+    head.add(tuft);
+    const hat = new THREE.Group();
+    hat.position.set(-0.05, 0.31, -0.02);
+    hat.rotation.z = 0.22;
+    hat.add(new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.3, 0.18, 22), mat('#ffffff', 0.5)));
+    const puff = new THREE.Mesh(new THREE.SphereGeometry(0.29, 18, 16), mat('#ffffff', 0.45));
+    puff.scale.set(1.05, 0.78, 1.05);
+    puff.position.y = 0.2;
+    hat.add(puff);
+    head.add(hat);
+    const apron = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.3, 0.42, 20, 1, false, -Math.PI * 0.42, Math.PI * 0.84), mat('#ffffff', 0.55));
+    apron.position.y = base.torsoY - 0.08;
+    const pocket = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.12, 0.04), mat('#e8eef5', 0.6));
+    pocket.position.set(0, base.torsoY - 0.14, 0.295);
+    base.bodyGroup.add(apron, pocket);
+    const whisk = new THREE.Group();
+    const metalM = mat('#d4dce3', 0.2, 0.85);
+    whisk.add(new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.22, 10), metalM));
+    for (let i = 0; i < 3; i++) {
+      const loop = new THREE.Mesh(new THREE.TorusGeometry(0.055, 0.008, 6, 16), metalM);
+      loop.scale.set(0.75, 1.4, 1);
+      loop.position.y = 0.18;
+      loop.rotation.y = (i / 3) * Math.PI;
+      whisk.add(loop);
+    }
+    whisk.position.set(0.02, -0.28, 0.1);
+    whisk.rotation.x = 0.8;
+    base.rightArm.add(whisk);
+  } else if (id === 'chef_nusantara') {
+    const matGold = mat('#e6b85c', 0.22, 0.85);
+    base = createBaseBody({ torsoColor: '#2E7D5B', pantsColor: '#2b241f', skinColor: '#d99e73' });
+    head = createExpressiveHead({ skinColor: '#d99e73', eyebrowColor: '#241a15', eyebrowThickness: 1.25, blushColor: '#d96b59' });
+    head.position.y = base.neckY + 0.34;
+    const stache = new THREE.Mesh(new THREE.CapsuleGeometry(0.024, 0.14, 6, 10), mat('#241a15', 0.7));
+    stache.rotation.z = Math.PI / 2;
+    stache.position.set(0, -0.072, 0.36);
+    head.add(stache);
+    head.add(new THREE.Mesh(new THREE.SphereGeometry(0.372, 22, 18, 0, Math.PI * 2, 0, Math.PI * 0.52), mat('#241a15', 0.7)));
+    const bandana = new THREE.Mesh(new THREE.TorusGeometry(0.36, 0.05, 12, 28), mat('#c85a32', 0.6));
+    bandana.rotation.x = Math.PI / 2;
+    bandana.position.y = 0.2;
+    const goldTrim = new THREE.Mesh(new THREE.TorusGeometry(0.368, 0.015, 8, 28), matGold);
+    goldTrim.rotation.x = Math.PI / 2;
+    goldTrim.position.y = 0.2;
+    head.add(bandana, goldTrim);
+    const apron = new THREE.Mesh(new THREE.CylinderGeometry(0.265, 0.3, 0.4, 20, 1, false, -Math.PI * 0.4, Math.PI * 0.8), mat('#f5e8d0', 0.68));
+    apron.position.y = base.torsoY - 0.09;
+    const sash = new THREE.Mesh(new THREE.CylinderGeometry(0.278, 0.285, 0.07, 24), matGold);
+    sash.position.y = base.torsoY + 0.08;
+    base.bodyGroup.add(apron, sash);
+    const spat = new THREE.Group();
+    spat.add(new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.34, 8), matGold));
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.12, 0.015), matGold);
+    blade.position.y = 0.21;
+    spat.add(blade);
+    spat.position.set(0.02, -0.28, 0.1);
+    spat.rotation.x = 0.75;
+    base.rightArm.add(spat);
+  } else if (id === 'chef_kenji') {
+    base = createBaseBody({ torsoColor: '#2B3A67', pantsColor: '#1d2233', skinColor: '#fce0c5' });
+    head = createExpressiveHead({ skinColor: '#fce0c5', eyebrowColor: '#1b1a1c', eyebrowThickness: 1.3 });
+    head.position.y = base.neckY + 0.34;
+    const hMat = mat('#1b1a1c', 0.6);
+    head.add(new THREE.Mesh(new THREE.SphereGeometry(0.375, 22, 18, 0, Math.PI * 2, 0, Math.PI * 0.56), hMat));
+    const bun = new THREE.Mesh(new THREE.SphereGeometry(0.11, 14, 12), hMat);
+    bun.position.set(0, 0.18, -0.37);
+    head.add(bun);
+    const hachi = new THREE.Mesh(new THREE.TorusGeometry(0.362, 0.038, 10, 28), mat('#ffffff', 0.55));
+    hachi.rotation.x = Math.PI / 2;
+    hachi.position.y = 0.2;
+    const knot = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 12), mat('#d93838', 0.5));
+    knot.position.set(0.36, 0.2, 0.06);
+    head.add(hachi, knot);
+    const obi = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.29, 0.11, 24), mat('#f2e6cf', 0.65));
+    obi.position.y = base.torsoY - 0.1;
+    base.bodyGroup.add(obi);
+    const knife = new THREE.Group();
+    const kh = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.14, 8), mat('#c99a62', 0.6));
+    const kb = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.26, 0.012), mat('#e0e6eb', 0.15, 0.9));
+    kb.position.y = 0.19;
+    knife.add(kh, kb);
+    knife.position.set(0.02, -0.28, 0.1);
+    knife.rotation.x = 0.85;
+    base.rightArm.add(knife);
+  } else if (id === 'chef_luna') {
+    base = createBaseBody({ torsoColor: '#f7ebd9', pantsColor: '#4c3f59' });
+    head = createExpressiveHead({ skinColor: '#ffe2cc', eyeScale: 1.12, eyebrowColor: '#7a523c', eyelashes: true, blushColor: '#ff7da8' });
+    head.position.y = base.neckY + 0.34;
+    const hMat = mat('#8c5d42', 0.68);
+    head.add(new THREE.Mesh(new THREE.SphereGeometry(0.382, 22, 18, 0, Math.PI * 2, 0, Math.PI * 0.64), hMat));
+    [-0.32, 0.32].forEach((x) => {
+      const bun = new THREE.Mesh(new THREE.SphereGeometry(0.115, 14, 12), hMat);
+      bun.position.set(x, 0.16, -0.14);
+      head.add(bun);
+    });
+    const beret = new THREE.Group();
+    beret.position.set(0.05, 0.33, 0);
+    beret.rotation.z = -0.24;
+    const bt = new THREE.Mesh(new THREE.SphereGeometry(0.34, 22, 16), mat('#7a284b', 0.62));
+    bt.scale.set(1.12, 0.44, 1.12);
+    beret.add(bt);
+    head.add(beret);
+    head.add(createGlasses({ type: 'round', color: '#c9a050' }));
+    const apron = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.3, 0.44, 20, 1, false, -Math.PI * 0.42, Math.PI * 0.84), mat('#9B7EDE', 0.62));
+    apron.position.y = base.torsoY - 0.07;
+    base.bodyGroup.add(apron);
+    const pin = new THREE.Group();
+    pin.add(
+      new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 0.28, 14), mat('#d9a46c', 0.58)),
+      new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.44, 10), mat('#b37c46', 0.6))
+    );
+    pin.rotation.z = Math.PI / 2;
+    pin.position.set(0.02, -0.29, 0.1);
+    base.rightArm.add(pin);
+  } else if (id === 'chef_bima') {
+    const matGold = mat('#e6b85c', 0.22, 0.85);
+    base = createBaseBody({ torsoColor: '#363638', pantsColor: '#242426', skinColor: '#e6b28a' });
+    head = createExpressiveHead({ skinColor: '#e6b28a', eyebrowColor: '#2b221e', eyebrowThickness: 1.4 });
+    head.position.y = base.neckY + 0.34;
+    const beard = new THREE.Mesh(new THREE.SphereGeometry(0.14, 14, 12), mat('#2b221e', 0.75));
+    beard.scale.set(1.1, 0.55, 0.7);
+    beard.position.set(0, -0.25, 0.26);
+    head.add(beard);
+    const crown = new THREE.Mesh(new THREE.SphereGeometry(0.382, 22, 16, 0, Math.PI * 2, 0, Math.PI * 0.48), mat('#333336', 0.65));
+    crown.position.y = 0.05;
+    const visor = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.3, 0.032, 18, 1, false, Math.PI * 0.6, Math.PI * 0.8), mat('#E86A33', 0.55));
+    visor.position.set(0, 0.14, -0.22);
+    visor.rotation.x = -0.15;
+    head.add(crown, visor);
+    const apron = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.3, 0.45, 20, 1, false, -Math.PI * 0.42, Math.PI * 0.84), mat('#593620', 0.65));
+    apron.position.y = base.torsoY - 0.06;
+    const buckle = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.06, 0.03), matGold);
+    buckle.position.set(0, base.torsoY + 0.1, 0.27);
+    base.bodyGroup.add(apron, buckle);
+    const tongs = new THREE.Group();
+    const tMat = mat('#cfd8de', 0.2, 0.88);
+    [-0.025, 0.025].forEach((x, i) => {
+      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.32, 0.022), tMat);
+      arm.position.set(x, 0.14, 0);
+      arm.rotation.z = i === 0 ? 0.1 : -0.1;
+      tongs.add(arm);
+    });
+    tongs.position.set(0.02, -0.28, 0.1);
+    tongs.rotation.x = 0.8;
+    base.rightArm.add(tongs);
+  } else if (id === 'cust_budi') {
+    base = createBaseBody({ torsoColor: '#34495E', sleeveColor: '#ffffff', pantsColor: '#232f3d' });
+    head = createExpressiveHead({ skinColor: '#ffdbbe', eyebrowColor: '#26201d' });
+    head.position.y = base.neckY + 0.34;
+    const hMat = mat('#26201d', 0.45);
+    head.add(new THREE.Mesh(new THREE.SphereGeometry(0.378, 22, 18, 0, Math.PI * 2, 0, Math.PI * 0.55), hMat));
+    const swoop = new THREE.Mesh(new THREE.SphereGeometry(0.16, 14, 12), hMat);
+    swoop.scale.set(1.3, 0.55, 0.9);
+    swoop.position.set(0.1, 0.3, 0.15);
+    swoop.rotation.z = -0.25;
+    head.add(swoop, createGlasses({ type: 'square', color: '#222222' }));
+    const shirt = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.24, 4), mat('#ffffff', 0.55));
+    shirt.rotation.x = Math.PI;
+    shirt.position.set(0, base.torsoY + 0.16, 0.22);
+    const tie = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.26, 0.03), mat('#d43737', 0.5));
+    tie.position.set(0, base.torsoY + 0.08, 0.26);
+    const bag = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.24, 0.32), mat('#5c3b22', 0.55));
+    bag.position.set(0.04, -0.4, 0);
+    base.bodyGroup.add(shirt, tie);
+    base.rightArm.add(bag);
+  } else if (id === 'cust_sinta') {
+    base = createBaseBody({ torsoColor: '#48B2A0', pantsColor: '#f7ebd9', shoeColor: '#b57b5b' });
+    head = createExpressiveHead({ skinColor: '#ffe0c8', eyeScale: 1.12, eyebrowColor: '#7a4d32', eyelashes: true, blushColor: '#ff8a9b' });
+    head.position.y = base.neckY + 0.34;
+    head.add(new THREE.Mesh(new THREE.SphereGeometry(0.388, 22, 18, 0, Math.PI * 2, 0, Math.PI * 0.66), mat('#8c5535', 0.65)));
+    const hat = new THREE.Group();
+    hat.position.set(-0.04, 0.33, 0);
+    hat.rotation.z = 0.2;
+    const top = new THREE.Mesh(new THREE.SphereGeometry(0.35, 22, 16), mat('#f7bfa8', 0.62));
+    top.scale.set(1.12, 0.42, 1.12);
+    const ribbon = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 10), mat('#e86868', 0.5));
+    ribbon.position.set(0.28, 0.02, 0.12);
+    hat.add(top, ribbon);
+    head.add(hat);
+    [-0.36, 0.36].forEach((x) => {
+      const pearl = new THREE.Mesh(new THREE.SphereGeometry(0.026, 10, 10), mat('#fffaf5', 0.15, 0.1));
+      pearl.position.set(x, -0.09, 0.02);
+      head.add(pearl);
+    });
+    const dress = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.48, 0.06), mat('#fff5e6', 0.65));
+    dress.position.set(0, base.torsoY, 0.24);
+    const sling = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.16, 0.18), mat('#e89a78', 0.55));
+    sling.position.set(-0.28, base.torsoY - 0.14, 0.06);
+    base.bodyGroup.add(dress, sling);
+  } else if (id === 'cust_raka') {
+    base = createBaseBody({ torsoColor: '#F2B705', pantsColor: '#3b5978', shoeColor: '#e04f3e' });
+    head = createExpressiveHead({ skinColor: '#ffdfc4', eyeScale: 1.14, eyebrowColor: '#4a3224' });
+    head.position.y = base.neckY + 0.34;
+    const crown = new THREE.Mesh(new THREE.SphereGeometry(0.382, 22, 16, 0, Math.PI * 2, 0, Math.PI * 0.48), mat('#e64539', 0.58));
+    crown.position.y = 0.05;
+    const visor = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.3, 0.032, 18, 1, false, -Math.PI * 0.4, Math.PI * 0.8), mat('#F2B705', 0.55));
+    visor.position.set(0, 0.14, 0.22);
+    visor.rotation.x = 0.14;
+    head.add(crown, visor);
+    [-0.06, 0.06].forEach((x) => {
+      const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.18, 8), mat('#ffffff', 0.6));
+      cord.position.set(x, base.torsoY + 0.16, 0.25);
+      base.bodyGroup.add(cord);
+    });
+    const pack = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.36, 0.18), mat('#3a506b', 0.68));
+    pack.position.set(0, base.torsoY, -0.32);
+    base.bodyGroup.add(pack);
+  } else if (id === 'cust_ratna') {
+    const matGold = mat('#e6b85c', 0.22, 0.85);
+    base = createBaseBody({ torsoColor: '#A3496B', pantsColor: '#593345', shoeColor: '#3b242f' });
+    head = createExpressiveHead({ skinColor: '#fce0cc', eyebrowColor: '#d9d9e3', blushColor: '#f58ca8', blushOpacity: 0.58 });
+    head.position.y = base.neckY + 0.33;
+    const hMat = mat('#e8e8f0', 0.68);
+    head.add(new THREE.Mesh(new THREE.SphereGeometry(0.382, 22, 18, 0, Math.PI * 2, 0, Math.PI * 0.6), hMat));
+    const bun = new THREE.Mesh(new THREE.SphereGeometry(0.155, 16, 14), hMat);
+    bun.position.set(0, 0.18, -0.36);
+    const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.42, 8), matGold);
+    pin.rotation.z = Math.PI / 2.4;
+    pin.position.set(0, 0.2, -0.36);
+    const pearl = new THREE.Mesh(new THREE.SphereGeometry(0.036, 12, 12), mat('#fffaf5', 0.15, 0.1));
+    pearl.position.set(0.18, 0.27, -0.36);
+    head.add(bun, pin, pearl);
+    const gr = createGlasses({ type: 'round', color: '#d4af55', yOffset: 0.01, zOffset: 0.375 });
+    gr.scale.setScalar(0.86);
+    head.add(gr);
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.22, 0.042, 10, 24), mat('#ffffff', 0.7));
+    collar.rotation.x = Math.PI / 2;
+    collar.position.y = base.neckY - 0.02;
+    base.bodyGroup.add(collar);
+    baseScale = 0.92;
   } else {
     // cust_kid
     base = createBaseBody({

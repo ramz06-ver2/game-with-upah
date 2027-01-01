@@ -78,6 +78,7 @@ function roomPayload(room) {
     code: room.code,
     hostId: room.hostId,
     levelId: room.levelId,
+    difficulty: room.difficulty === 'hard' ? 'hard' : 'normal',
     isTutorial: Boolean(room.isTutorial),
     status: room.status,
     players: room.players.map((p) => ({
@@ -86,6 +87,7 @@ function roomPayload(room) {
       color: p.color,
       chefStyle: p.chefStyle,
       isHost: p.id === room.hostId,
+      ready: p.id === room.hostId ? true : Boolean(p.ready),
     })),
   };
 }
@@ -111,7 +113,7 @@ function startMatch(room) {
   room.simInstance = createKitchenSim(
     room.levelId,
     room.players.map((p) => ({ id: p.id, name: p.name, color: p.color, chefStyle: p.chefStyle })),
-    { tutorial: Boolean(room.isTutorial) }
+    { tutorial: Boolean(room.isTutorial), difficulty: room.difficulty === 'hard' ? 'hard' : 'normal' }
   );
 
   broadcast(room, {
@@ -189,6 +191,7 @@ wss.on('connection', (ws) => {
     color: CHEF_COLORS[0],
     chefStyle: DEFAULT_CHEF_STYLES[0],
     roomCode: null,
+    ready: false,
     ws,
   };
 
@@ -218,11 +221,13 @@ wss.on('connection', (ws) => {
         client.name = String(msg.name || 'Chef').trim().slice(0, 14) || 'Chef';
         client.color = CHEF_COLORS[0];
         client.chefStyle = DEFAULT_CHEF_STYLES.includes(msg.chefStyle) ? msg.chefStyle : DEFAULT_CHEF_STYLES[0];
+        client.ready = true;
         client.roomCode = code;
         const room = {
           code,
           hostId: client.id,
           levelId: LEVEL_MAP[msg.levelId] ? msg.levelId : LEVEL_DEFS[0].id,
+          difficulty: msg.difficulty === 'hard' ? 'hard' : 'normal',
           isTutorial: Boolean(msg.isTutorial),
           status: 'lobby',
           players: [client],
@@ -260,6 +265,7 @@ wss.on('connection', (ws) => {
           DEFAULT_CHEF_STYLES.includes(msg.chefStyle)
             ? msg.chefStyle
             : DEFAULT_CHEF_STYLES.find((s) => !usedStyles.has(s)) || DEFAULT_CHEF_STYLES[room.players.length % 4];
+        client.ready = false;
         client.roomCode = code;
         room.players.push(client);
         send(ws, { type: 'room_joined', playerId: client.id, room: roomPayload(room) });
@@ -285,6 +291,22 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'set_difficulty': {
+        const room = rooms.get(client.roomCode);
+        if (!room || room.hostId !== client.id) return;
+        room.difficulty = msg.difficulty === 'hard' ? 'hard' : 'normal';
+        broadcast(room, { type: 'room_state', room: roomPayload(room) });
+        break;
+      }
+
+      case 'toggle_ready': {
+        const room = rooms.get(client.roomCode);
+        if (!room || room.status !== 'lobby') return;
+        client.ready = !client.ready;
+        broadcast(room, { type: 'room_state', room: roomPayload(room) });
+        break;
+      }
+
       case 'ping': {
         send(ws, { type: 'pong', ts: msg.ts });
         break;
@@ -304,7 +326,31 @@ wss.on('connection', (ws) => {
         stopRoomLoop(room);
         room.status = 'lobby';
         room.simInstance = null;
+        for (const p of room.players) p.ready = p.id === room.hostId;
         broadcast(room, { type: 'returned_lobby', room: roomPayload(room) });
+        break;
+      }
+
+      case 'emote': {
+        const room = rooms.get(client.roomCode);
+        if (!room || !room.simInstance || room.status !== 'playing') return;
+        room.simInstance.triggerEmote(client.id, msg.emoteId);
+        break;
+      }
+
+      case 'social_action': {
+        const room = rooms.get(client.roomCode);
+        if (!room || !room.simInstance || room.status !== 'playing') return;
+        room.simInstance.triggerSocialAction(client.id, msg.kind);
+        break;
+      }
+
+      case 'quick_chat': {
+        const room = rooms.get(client.roomCode);
+        if (!room || room.status !== 'playing') return;
+        const text = String(msg.text || '').trim().slice(0, 32);
+        if (!text) return;
+        broadcast(room, { type: 'quick_chat', chefId: client.id, name: client.name, text });
         break;
       }
 

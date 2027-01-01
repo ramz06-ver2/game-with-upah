@@ -49,6 +49,19 @@ export function createChefMesh(colorHex, isLocal = false, chefStyleId = 'chef_cl
   holdAnchor.position.set(0, 0.78, 0.68);
   bodyPivot.add(holdAnchor);
 
+  // Spinning stun stars above head (visible during bonk stun 0.8s)
+  const stunGroup = new THREE.Group();
+  stunGroup.position.y = 2.45;
+  stunGroup.visible = false;
+  const starMat = new THREE.MeshBasicMaterial({ color: '#fde047' });
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI * 2;
+    const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.11, 0), starMat);
+    star.position.set(Math.cos(a) * 0.42, 0, Math.sin(a) * 0.42);
+    stunGroup.add(star);
+  }
+  root.add(stunGroup);
+
   const rig = model.userData.animRig;
   const face = model.userData.faceRig;
 
@@ -59,21 +72,35 @@ export function createChefMesh(colorHex, isLocal = false, chefStyleId = 'chef_cl
   };
 
   function update(chefData, dt, isActiveLocal, time, steelTex) {
-    root.position.set(chefData.x, 0, chefData.z);
+    const isRooted = (chefData.rootTimer || 0) > 0;
+    const isStunned = (chefData.stunTimer || 0) > 0;
+    const hasBoots = (chefData.speedBoostTimer || 0) > 0;
+    const hasKnife = (chefData.sharpKnifeTimer || 0) > 0;
+    const shakeX = isRooted ? Math.sin(time * 48) * 0.06 : 0;
+
+    root.position.set(chefData.x + shakeX, 0, chefData.z);
     root.rotation.y = chefData.rot;
 
-    // Selection ring pulse
+    // Selection ring pulse + buff glow color
     const pulse = isActiveLocal ? 1.0 + Math.sin(time * 6) * 0.08 : 1.0;
-    ring.scale.setScalar(pulse);
-    ring.material.opacity = isActiveLocal ? 0.92 : 0.36;
+    ring.scale.setScalar(hasBoots ? pulse * 1.1 : pulse);
+    ring.material.color.set(hasBoots ? '#facc15' : hasKnife ? '#38bdf8' : colorHex);
+    ring.material.opacity = isActiveLocal || hasBoots || hasKnife ? 0.92 : 0.36;
+
+    // Spinning stun stars
+    stunGroup.visible = isStunned;
+    if (isStunned) {
+      stunGroup.rotation.y = time * 8;
+      stunGroup.position.y = 2.42 + Math.sin(time * 10) * 0.08;
+    }
 
     // Walk bounce, squash & stretch, lean
     const moving = chefData.speed > 0.25;
     if (moving) {
-      state.walkPhase += dt * (chefData.dashTimer > 0 ? 22 : 13.5);
+      state.walkPhase += dt * (chefData.dashTimer > 0 ? 22 : hasBoots ? 17.5 : 13.5);
     }
     const bob = moving ? Math.abs(Math.sin(state.walkPhase)) * 0.14 : Math.sin(time * 2.6) * 0.02;
-    const tilt = chefData.dashTimer > 0 ? 0.32 : moving ? 0.09 : 0;
+    const tilt = isStunned ? Math.sin(time * 16) * 0.18 : chefData.dashTimer > 0 ? 0.32 : moving ? 0.09 : 0;
     const pop = (chefData.actionAnim || 0) * 0.14;
 
     bodyPivot.position.y = bob;
@@ -91,7 +118,7 @@ export function createChefMesh(colorHex, isLocal = false, chefStyleId = 'chef_cl
 
     // Subtle head bob & tilt
     rig.head.position.y = rig.baseHeadY + (moving ? Math.sin(state.walkPhase * 2) * 0.015 : Math.sin(time * 2.6) * 0.012);
-    rig.head.rotation.z = moving ? Math.sin(state.walkPhase) * 0.06 : 0;
+    rig.head.rotation.z = isStunned ? Math.sin(time * 22) * 0.22 : moving ? Math.sin(state.walkPhase) * 0.06 : 0;
 
     // Auto eye blinking
     rig.blinkTimer -= dt;
@@ -103,11 +130,17 @@ export function createChefMesh(colorHex, isLocal = false, chefStyleId = 'chef_cl
     face.leftEyeWrap.scale.y += (targetEyeY - face.leftEyeWrap.scale.y) * 0.35;
     face.rightEyeWrap.scale.y += (targetEyeY - face.rightEyeWrap.scale.y) * 0.35;
 
-    // Dynamic 3D facial expression based on action!
+    // Dynamic 3D facial expression based on emote, stun, or action!
     let expr = 'happy';
-    if (chefData.spraying || chefData.chopping) expr = 'angry';
-    else if (chefData.dashTimer > 0 || chefData.throwAnim > 0.15) expr = 'hungry';
-    else if (chefData.washing) expr = 'neutral';
+    if (isStunned || chefData.activeEmote === 'panic' || chefData.activeEmote === 'angry' || chefData.spraying || chefData.chopping) {
+      expr = 'angry';
+    } else if (chefData.activeEmote === 'cry' || isRooted) {
+      expr = 'neutral';
+    } else if (chefData.activeEmote === 'fire' || chefData.dashTimer > 0 || chefData.throwAnim > 0.15) {
+      expr = 'hungry';
+    } else if (chefData.washing) {
+      expr = 'neutral';
+    }
     applyExpression(model, expr);
 
     // Articulated arm poses

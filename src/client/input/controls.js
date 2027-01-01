@@ -25,6 +25,19 @@ export function createControls(handlers) {
     else if (code === 'ShiftLeft' || code === 'ShiftRight' || code === 'KeyL') handlers.onAction?.('dash');
     else if (code === 'Tab' || code === 'KeyQ') handlers.onSwitchChef?.();
     else if (code === 'KeyM') handlers.onToggleMute?.();
+    // 6 Emotes via keyboard digits 1-6 (0.84s cooldown)
+    else if (code === 'Digit1') handlers.onEmote?.('angry');
+    else if (code === 'Digit2') handlers.onEmote?.('cry');
+    else if (code === 'Digit3') handlers.onEmote?.('happy');
+    else if (code === 'Digit4') handlers.onEmote?.('cool');
+    else if (code === 'Digit5') handlers.onEmote?.('fire');
+    else if (code === 'Digit6') handlers.onEmote?.('panic');
+    // 3 Teammate social actions via Z/X/C (shared 3.0s cooldown)
+    else if (code === 'KeyZ') handlers.onSocialAction?.('grab');
+    else if (code === 'KeyX') handlers.onSocialAction?.('shove');
+    else if (code === 'KeyC') handlers.onSocialAction?.('bonk');
+    // Quick chat / ping toggle
+    else if (code === 'KeyT') handlers.onToggleQuickChat?.();
   }
 
   function onKeyUp(e) {

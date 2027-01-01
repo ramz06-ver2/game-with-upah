@@ -3,20 +3,40 @@ import { LEVEL_DEFS, LEVEL_MAP } from '../../shared/levels.js';
 import { CHEF_IDS, CHEF_META } from '../render/characters.js';
 import { getCustomerForOrder, getMoodFromRatio, renderCustomerSvg } from './customers.js';
 
+const MEAT_SVG = `<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 17C3 10 10 5 18 6c7 1 11 6 10 12-1 6-8 9-15 8-5-1-7-4-8-9Z" fill="#fff1f2" stroke="#7f1d1d" stroke-width="1.8"/><path d="M7.5 16.8C6.2 11.8 11.5 8 17.5 8.8c5.2.7 8.2 4.3 7.5 8.8-.8 4.4-6 6.6-11.5 5.9-3.6-.5-5.2-2.9-6-6.7Z" fill="#dc2626"/><path d="M10.5 14c3 1 5.5-2 9-1.2M12 19.2c3-.8 5.2 1.2 8.2-.4" stroke="#fee2e2" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>`;
+
 const ING_EMOJI = {
   tomato: '🍅',
   onion: '🧅',
   lettuce: '🥬',
-  meat: '🥩',
+  meat: MEAT_SVG,
   bun: '🍔',
   cheese: '🧀',
 };
 
 const KIND_EMOJI = {
-  soup: '🍜',
+  soup: '🍲',
   salad: '🥗',
   burger: '🍔',
 };
+
+const EMOTE_DEFS = [
+  { id: 'angry', icon: '😡', key: '1', label: 'Marah' },
+  { id: 'cry', icon: '😭', key: '2', label: 'Nangis' },
+  { id: 'happy', icon: '😄', key: '3', label: 'Senang' },
+  { id: 'cool', icon: '😎', key: '4', label: 'Keren' },
+  { id: 'fire', icon: '🔥', key: '5', label: 'Api' },
+  { id: 'panic', icon: '😱', key: '6', label: 'Panik' },
+];
+
+const QUICK_CHAT_PRESETS = [
+  'Butuh Piring!',
+  'Awas Gosong!',
+  'Bantu Potong!',
+  'Siap Saji!',
+];
+
+const BURN_DANGER_SECS = 5.5;
 
 function esc(str) {
   return String(str)
@@ -29,9 +49,11 @@ function esc(str) {
 export function createHud(root, actions) {
   let screen = 'menu'; // 'menu' | 'lobby' | 'play' | 'gameover'
   let selectedLevel = LEVEL_DEFS[0].id;
+  let selectedDifficulty = localStorage.getItem('bistro_diff') === 'hard' ? 'hard' : 'normal';
   let selectedChef = localStorage.getItem('bistro_chef') || CHEF_IDS[0];
   if (!CHEF_IDS.includes(selectedChef)) selectedChef = CHEF_IDS[0];
   let playerName = localStorage.getItem('bistro_name') || 'KokiHebat';
+  let quickChatOpen = false;
   let errorMsg = '';
   let toastMsg = '';
   let toastTimer = null;
@@ -188,9 +210,14 @@ export function createHud(root, actions) {
             ${renderStageCards(true)}
           </div>
 
+          <div class="mode-toggle-row" style="max-width:440px;margin:0 auto 14px;">
+            <button type="button" class="mode-pill normal ${selectedDifficulty === 'normal' ? 'active' : ''}" data-diff="normal">😊 Normal (1 Jendela Saji)</button>
+            <button type="button" class="mode-pill hard ${selectedDifficulty === 'hard' ? 'active' : ''}" data-diff="hard">🔥 Sulit (2 Saji • Timer Ketat)</button>
+          </div>
+
           <div class="menu-controls">
             <div class="panel-box">
-              <label class="field-label" for="inp-name">Nama &amp; Karakter Koki</label>
+              <label class="field-label" for="inp-name">Nama &amp; Karakter Koki (10 Pilihan)</label>
               <input id="inp-name" class="text-input" maxlength="14" value="${esc(playerName)}" placeholder="Misal: ChefBudi" />
               <div class="chef-picker">${chefPills}</div>
             </div>
@@ -201,7 +228,7 @@ export function createHud(root, actions) {
                 <button id="btn-join" class="btn btn-ocean" ${busyConnect ? 'disabled' : ''}>${busyConnect ? '⏳' : 'Gabung'}</button>
               </div>
               <div style="font-size:11.5px;color:${urlRoom ? '#fde047' : 'var(--text-muted)'};margin-top:9px;">
-                ${urlRoom ? `✨ Kamu diundang ke Room <strong>${esc(urlRoom.toUpperCase())}</strong> — klik Gabung!` : '4 Koki HD & 5 Pembeli Ekspresif siap meramaikan dapurmu!'}
+                ${urlRoom ? `✨ Kamu diundang ke Room <strong>${esc(urlRoom.toUpperCase())}</strong> — klik Gabung!` : '10 Koki HD & 9 Pembeli Ekspresif bersuara siap meramaikan dapurmu!'}
               </div>
             </div>
           </div>
@@ -235,7 +262,20 @@ export function createHud(root, actions) {
     screenLayer.querySelectorAll('[data-level]').forEach((btn) => {
       btn.addEventListener('click', () => {
         selectedLevel = btn.dataset.level;
-        actions.onPreviewLevel?.(selectedLevel);
+        actions.onPreviewLevel?.(selectedLevel, selectedDifficulty);
+        render();
+      });
+    });
+
+    screenLayer.querySelectorAll('[data-diff]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        selectedDifficulty = btn.dataset.diff === 'hard' ? 'hard' : 'normal';
+        try {
+          localStorage.setItem('bistro_diff', selectedDifficulty);
+        } catch {
+          // ignore
+        }
+        actions.onPreviewLevel?.(selectedLevel, selectedDifficulty);
         render();
       });
     });
@@ -246,7 +286,7 @@ export function createHud(root, actions) {
       busyConnect = true;
       errorMsg = '';
       render();
-      actions.onCreateRoom?.(playerName, selectedLevel);
+      actions.onCreateRoom?.(playerName, selectedLevel, false, selectedDifficulty);
     });
 
     screenLayer.querySelector('#btn-join').addEventListener('click', () => {
@@ -265,30 +305,36 @@ export function createHud(root, actions) {
 
     screenLayer.querySelector('#btn-solo').addEventListener('click', () => {
       saveName(nameInp.value);
-      actions.onStartSolo?.(selectedLevel, playerName, false);
+      actions.onStartSolo?.(selectedLevel, playerName, false, selectedDifficulty);
     });
 
     screenLayer.querySelector('#btn-tutorial').addEventListener('click', () => {
       saveName(nameInp.value);
-      actions.onStartSolo?.(selectedLevel, playerName, true);
+      actions.onStartSolo?.(selectedLevel, playerName, true, 'normal');
     });
   }
 
   function renderLobby() {
     if (!roomData) return;
     const isHost = roomData.hostId === myPlayerId;
+    const diff = roomData.difficulty === 'hard' ? 'hard' : 'normal';
     selectedLevel = roomData.levelId;
+    selectedDifficulty = diff;
+    const me = roomData.players.find((p) => p.id === myPlayerId);
+    const readyCount = roomData.players.filter((p) => p.isHost || p.ready).length;
+    const totalCount = roomData.players.length;
 
     const slots = [];
     for (let i = 0; i < 4; i++) {
       const p = roomData.players[i];
       if (p) {
-        const meta = CHEF_META[p.chefStyle] || CHEF_META[CHEF_IDS[i % 4]];
+        const meta = CHEF_META[p.chefStyle] || CHEF_META[CHEF_IDS[i % CHEF_IDS.length]];
+        const isReady = p.isHost || Boolean(p.ready);
         slots.push(`
           <div class="player-slot filled">
             <div class="chef-dot" style="background:${p.color}">${meta.emoji}</div>
             <div style="font-family:Fredoka,sans-serif;font-weight:600;font-size:15px;">${esc(p.name)}</div>
-            <div style="font-size:11px;color:#fde047;margin-top:2px;">${p.isHost ? '👑 Host' : 'Siap'} • ${esc(meta.name.replace('Koki ', ''))}</div>
+            <div style="font-size:11px;color:${isReady ? '#86efac' : '#fde047'};margin-top:2px;">${p.isHost ? '👑 Host' : isReady ? '✅ Siap' : '⏳ Menunggu'} • ${esc(meta.name.replace('Koki ', ''))}</div>
           </div>
         `);
       } else {
@@ -322,8 +368,17 @@ export function createHud(root, actions) {
           <div class="stage-grid">${renderStageCards(isHost)}</div>
 
           <div class="action-row">
-            ${isHost ? `<button id="btn-toggle-tut" class="btn ${roomData.isTutorial ? 'btn-mint' : 'btn-ghost'}">${roomData.isTutorial ? '🎓 Mode: Tutorial (1x Tiap Menu)' : '🔥 Mode: Normal (3 Menit)'}</button>` : `<div class="btn btn-ghost" style="cursor:default;">${roomData.isTutorial ? '🎓 Mode Tutorial' : '🔥 Mode Normal'}</div>`}
-            ${isHost ? `<button id="btn-start-match" class="btn btn-primary">🔥 Mulai Masak Sekarang!</button>` : `<div class="btn btn-ghost" style="cursor:default;">⏳ Menunggu Host memulai...</div>`}
+            ${
+              isHost
+                ? `<button id="btn-toggle-diff" class="btn ${diff === 'hard' ? 'btn-primary' : 'btn-mint'}">${diff === 'hard' ? '🔥 Sulit (2 Saji • Timer Ketat)' : '😊 Normal (1 Saji)'}</button>`
+                : `<div class="btn btn-ghost" style="cursor:default;">${diff === 'hard' ? '🔥 Sulit (2 Saji)' : '😊 Normal (1 Saji)'}</div>`
+            }
+            ${isHost ? `<button id="btn-toggle-tut" class="btn ${roomData.isTutorial ? 'btn-mint' : 'btn-ghost'}">${roomData.isTutorial ? '🎓 Tutorial (1x Menu)' : '🎯 Mode Target Pesanan'}</button>` : `<div class="btn btn-ghost" style="cursor:default;">${roomData.isTutorial ? '🎓 Tutorial' : '🎯 Target Pesanan'}</div>`}
+            ${
+              isHost
+                ? `<button id="btn-start-match" class="btn btn-primary">🔥 Mulai Masak (${readyCount}/${totalCount} Siap)</button>`
+                : `<button id="btn-ready" class="btn ${me?.ready ? 'btn-mint' : 'btn-gold'}">${me?.ready ? '✅ Batal Siap' : '✋ Saya Siap!'}</button>`
+            }
             <button id="btn-leave" class="btn btn-ghost">← Keluar</button>
           </div>
         </div>
@@ -342,11 +397,18 @@ export function createHud(root, actions) {
           actions.onSelectLevel?.(btn.dataset.level);
         });
       });
+      screenLayer.querySelector('#btn-toggle-diff')?.addEventListener('click', () => {
+        actions.onSetDifficulty?.(diff === 'hard' ? 'normal' : 'hard');
+      });
       screenLayer.querySelector('#btn-toggle-tut')?.addEventListener('click', () => {
         actions.onToggleTutorial?.(!roomData.isTutorial);
       });
       screenLayer.querySelector('#btn-start-match')?.addEventListener('click', () => {
         actions.onStartOnline?.();
+      });
+    } else {
+      screenLayer.querySelector('#btn-ready')?.addEventListener('click', () => {
+        actions.onToggleReady?.();
       });
     }
 
@@ -376,14 +438,34 @@ export function createHud(root, actions) {
           <div class="score-label">Skor Dapur</div>
           <div id="hud-score-val" class="score-val">0</div>
         </div>
+        <div id="hud-target" class="target-pill">🎯 0 / 6</div>
         <div id="hud-combo" class="combo-badge" style="display:none;">x2 🔥</div>
+        <div id="hud-buffs" class="buff-strip"></div>
       </div>
       <div class="hud-keys">
         <span><span class="keycap">WASD</span>Gerak</span>
         <span><span class="keycap">Space</span>Ambil/Taruh</span>
         <span><span class="keycap">E</span>Potong/Cuci/Lempar</span>
         <span><span class="keycap">Shift</span>Dash</span>
+        <span><span class="keycap">Z/X/C</span>Aksi Teman</span>
+        <span><span class="keycap">1-6</span>Emot</span>
+        <span><span class="keycap">T</span>Chat</span>
         ${gameMode === 'solo' ? '<span><span class="keycap">Tab</span>Ganti Chef</span>' : ''}
+      </div>
+      <div class="hud-social-dock">
+        <div id="quick-chat-pop" class="quick-chat-pop" style="display:none;">
+          ${QUICK_CHAT_PRESETS.map((msg) => `<button type="button" class="dock-btn" data-qchat="${esc(msg)}">${esc(msg)}</button>`).join('')}
+        </div>
+        <div class="dock-row">
+          <button type="button" class="dock-btn" data-social="grab" title="Jambak teman 0,65s"><span class="dock-key">Z</span>✋ Jambak</button>
+          <button type="button" class="dock-btn" data-social="shove" title="Lempar teman 0,5 ubin"><span class="dock-key">X</span>💨 Lempar</button>
+          <button type="button" class="dock-btn" data-social="bonk" title="Pukul teman (stun 0,8s)"><span class="dock-key">C</span>🔨 Pukul</button>
+          <span id="social-cd-label" style="font-size:10.5px;color:#fde68a;font-weight:700;padding:0 4px;"></span>
+          <button type="button" class="dock-btn" id="btn-qchat"><span class="dock-key">T</span>💬</button>
+        </div>
+        <div class="dock-row">
+          ${EMOTE_DEFS.map((em) => `<button type="button" class="dock-btn" data-emote="${em.id}" title="${em.label}"><span class="dock-key">${em.key}</span>${em.icon}</button>`).join('')}
+        </div>
       </div>
       <div id="hud-timer" class="hud-timer">
         <svg viewBox="0 0 100 100">
@@ -398,7 +480,13 @@ export function createHud(root, actions) {
       ordersEl: screenLayer.querySelector('#hud-orders'),
       tutorialEl: screenLayer.querySelector('#hud-tutorial'),
       scoreVal: screenLayer.querySelector('#hud-score-val'),
+      targetEl: screenLayer.querySelector('#hud-target'),
       comboEl: screenLayer.querySelector('#hud-combo'),
+      buffsEl: screenLayer.querySelector('#hud-buffs'),
+      socialBtns: [...screenLayer.querySelectorAll('[data-social]')],
+      emoteBtns: [...screenLayer.querySelectorAll('[data-emote]')],
+      socialCdEl: screenLayer.querySelector('#social-cd-label'),
+      qchatPop: screenLayer.querySelector('#quick-chat-pop'),
       timerEl: screenLayer.querySelector('#hud-timer'),
       timerRing: screenLayer.querySelector('#timer-ring'),
       timerText: screenLayer.querySelector('#timer-text'),
@@ -410,6 +498,9 @@ export function createHud(root, actions) {
       lastTutText: '',
       lastTutVisible: false,
       lastScore: -1,
+      lastTargetText: '',
+      lastBuffSig: '',
+      lastSocialCdText: '',
       lastCombo: -1,
       lastTimerText: '',
       lastTimerDash: '',
@@ -419,6 +510,24 @@ export function createHud(root, actions) {
       worldSeen: new Set(),
       lastWorldAt: 0,
     };
+
+    screenLayer.querySelectorAll('[data-emote]').forEach((btn) => {
+      btn.addEventListener('click', () => actions.onEmote?.(btn.dataset.emote));
+    });
+    screenLayer.querySelectorAll('[data-social]').forEach((btn) => {
+      btn.addEventListener('click', () => actions.onSocialAction?.(btn.dataset.social));
+    });
+    screenLayer.querySelector('#btn-qchat')?.addEventListener('click', () => {
+      quickChatOpen = !quickChatOpen;
+      hudRefs.qchatPop.style.display = quickChatOpen ? 'flex' : 'none';
+    });
+    screenLayer.querySelectorAll('[data-qchat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        quickChatOpen = false;
+        hudRefs.qchatPop.style.display = 'none';
+        actions.onQuickChat?.(btn.dataset.qchat);
+      });
+    });
 
     screenLayer.querySelector('#btn-room-chip').addEventListener('click', () => {
       if (gameMode === 'online' && roomData) {
@@ -449,7 +558,9 @@ export function createHud(root, actions) {
   function renderGameOver(snap) {
     const lvl = LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0];
     const isTut = Boolean(snap.isTutorial);
-    const stars = isTut ? 3 : snap.stars || 0;
+    const won = isTut || Boolean(snap.victory);
+    const isHard = snap.difficulty === 'hard';
+    const stars = isTut ? 3 : won ? Math.max(1, snap.stars || 0) : 0;
     const starHtml = [0, 1, 2]
       .map(
         (i) =>
@@ -457,16 +568,17 @@ export function createHud(root, actions) {
       )
       .join('');
     const isHost = gameMode === 'solo' || !roomData || roomData.hostId === myPlayerId;
+    const target = snap.orderTarget || 0;
 
     screenLayer.innerHTML = `
       <div class="overlay-backdrop">
         <div class="glass-card result-card">
-          <div class="brand-pill">${isTut ? '🎓 Tutorial Selesai • ' : ''}${esc(lvl.name)}</div>
-          <h2 class="brand-title" style="font-size:38px;">${isTut ? 'Siap Memasak!' : 'Shift Selesai!'}</h2>
+          <div class="brand-pill">${isTut ? '🎓 Tutorial Selesai • ' : `${isHard ? '🔥 Sulit' : '😊 Normal'} • `}${esc(lvl.name)}</div>
+          <h2 class="brand-title" style="font-size:38px;">${isTut ? 'Siap Memasak!' : won ? '🏆 Target Tercapai!' : '⏰ Waktu Habis!'}</h2>
           <div class="stars-row">${starHtml}</div>
           <div class="score-val" style="font-size:52px;">${snap.score}</div>
-          <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-            ${isTut ? 'Semua resep di level ini berhasil kamu selesaikan!' : `Target Bintang: ${lvl.starThresholds.join(' / ')}`}
+          <div style="font-size:12.5px;color:${won ? '#86efac' : '#fda4af'};margin-top:4px;">
+            ${isTut ? 'Semua resep di level ini berhasil kamu selesaikan!' : `Pesanan: ${snap.servedCount} / ${target} • Bintang: ${lvl.starThresholds.join(' / ')}`}
           </div>
           <div class="stats-grid">
             <div class="stat-box">
@@ -534,6 +646,23 @@ export function createHud(root, actions) {
       el.className = 'w-tag';
     } else if (kind === 'alert') {
       el.className = 'w-alert';
+    } else if (kind === 'pot_badge') {
+      el.className = 'w-pot-badge';
+    } else if (kind === 'burn_timer') {
+      el.className = 'w-burn-timer';
+      const bar = document.createElement('div');
+      bar.className = 'w-burn-bar';
+      fillEl = document.createElement('div');
+      bar.appendChild(fillEl);
+      const lbl = document.createElement('div');
+      lbl.className = 'w-burn-label';
+      el.appendChild(bar);
+      el.appendChild(lbl);
+      el._lbl = lbl;
+    } else if (kind === 'emote') {
+      el.className = 'w-emote';
+    } else if (kind === 'chat') {
+      el.className = 'w-chat';
     } else if (kind === 'bubble') {
       el.className = 'cust-bubble';
     } else if (kind === 'popup') {
@@ -569,14 +698,42 @@ export function createHud(root, actions) {
     }
   }
 
-  function updatePlayHud(snap, parsedTiles, projectFn, customerBubbles = [], displayChefs = null, chopOverrides = null) {
+  function updatePlayHud(snap, parsedTiles, projectFn, customerBubbles = [], displayChefs = null, chopOverrides = null, washOverrides = null, quickChats = null) {
     if (screen !== 'play' || !hudRefs || !snap) return;
     const now = performance.now();
 
-    // Score & Combo (skip redundant DOM writes)
+    // Score & Target & Combo (skip redundant DOM writes)
     if (snap.score !== hudRefs.lastScore) {
       hudRefs.lastScore = snap.score;
       hudRefs.scoreVal.textContent = String(snap.score);
+    }
+    const targetTxt = snap.isTutorial
+      ? `🎓 ${snap.servedCount} / ${snap.orderTarget || 3}`
+      : `🎯 ${snap.servedCount} / ${snap.orderTarget || 6}${snap.difficulty === 'hard' ? ' • SULIT' : ''}`;
+    if (targetTxt !== hudRefs.lastTargetText && hudRefs.targetEl) {
+      hudRefs.lastTargetText = targetTxt;
+      hudRefs.targetEl.textContent = targetTxt;
+    }
+    const myChef = (displayChefs || snap.chefs).find((c) => c.id === myPlayerId);
+    if (myChef) {
+      const sCd = myChef.socialCooldown || 0;
+      const sTxt = sCd > 0.05 ? `${sCd.toFixed(1)}s` : '';
+      if (sTxt !== hudRefs.lastSocialCdText) {
+        hudRefs.lastSocialCdText = sTxt;
+        hudRefs.socialCdEl.textContent = sTxt;
+        for (const b of hudRefs.socialBtns) b.classList.toggle('on-cd', sCd > 0.05);
+      }
+      const eCd = (myChef.emoteCooldown || 0) > 0.05;
+      for (const b of hudRefs.emoteBtns) b.classList.toggle('on-cd', eCd);
+
+      const buffs = [];
+      if ((myChef.speedBoostTimer || 0) > 0.1) buffs.push(`<div class="buff-badge" style="color:#fde047;">⚡ Sepatu ${myChef.speedBoostTimer.toFixed(1)}s</div>`);
+      if ((myChef.sharpKnifeTimer || 0) > 0.1) buffs.push(`<div class="buff-badge" style="color:#38bdf8;">🔪 Pisau ${myChef.sharpKnifeTimer.toFixed(1)}s</div>`);
+      const buffSig = buffs.join('');
+      if (buffSig !== hudRefs.lastBuffSig && hudRefs.buffsEl) {
+        hudRefs.lastBuffSig = buffSig;
+        hudRefs.buffsEl.innerHTML = buffSig;
+      }
     }
     const comboKey = snap.combo >= 2 ? snap.combo : 0;
     if (comboKey !== hudRefs.lastCombo) {
@@ -637,7 +794,7 @@ export function createHud(root, actions) {
         hudRefs.lastTimerText = nextText;
         hudRefs.timerText.textContent = nextText;
       }
-      const totalDur = (LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0]).duration;
+      const totalDur = snap.durationTotal || (LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0]).duration;
       const ratio = Math.max(0, Math.min(1, snap.timeLeft / totalDur));
       const nextDash = String(Math.round(264 * (1 - ratio) * 4) / 4);
       if (nextDash !== hudRefs.lastTimerDash) {
@@ -794,31 +951,59 @@ export function createHud(root, actions) {
           }
         }
 
-        // Washing progress
-        if (item.kind === 'plate' && item.dirty && item.washProgress > 0 && item.washProgress < 1) {
-          const pt = projectFn(tile.x, 1.85, tile.z);
-          if (pt) {
-            const key = `wash:${dt.i}`;
-            seen.add(key);
-            const rec = getOrCreateWorldNode(key, 'progress');
-            placeWorldAnchor(rec, pt.x, pt.y);
-            const wStr = `${Math.round(item.washProgress * 1000) / 10}%`;
-            if (rec.lastW !== wStr) {
-              rec.lastW = wStr;
-              rec.fillEl.style.width = wStr;
-            }
-            const bg = 'linear-gradient(90deg,#38bdf8,#34d399)';
-            if (rec.lastBg !== bg) {
-              rec.lastBg = bg;
-              rec.fillEl.style.background = bg;
+        // Washing progress (uses smooth local Guest prediction override when available!)
+        if (item.kind === 'plate' && item.dirty) {
+          const ov = washOverrides ? washOverrides.get(dt.i) : null;
+          const prog = ov ? ov.visVal : item.washProgress;
+          if (prog > 0 && prog < 1) {
+            const pt = projectFn(tile.x, 1.85, tile.z);
+            if (pt) {
+              const key = `wash:${dt.i}`;
+              seen.add(key);
+              const rec = getOrCreateWorldNode(key, 'progress');
+              placeWorldAnchor(rec, pt.x, pt.y);
+              const wStr = `${Math.round(prog * 1000) / 10}%`;
+              if (rec.lastW !== wStr) {
+                rec.lastW = wStr;
+                rec.fillEl.style.width = wStr;
+              }
+              const bg = 'linear-gradient(90deg,#38bdf8,#34d399)';
+              if (rec.lastBg !== bg) {
+                rec.lastBg = bg;
+                rec.fillEl.style.background = bg;
+              }
             }
           }
         }
 
-        // Cooking / Burning progress
-        if ((item.kind === 'pot' || item.kind === 'pan') && item.ingredients.length > 0 && !item.burned) {
-          const pt = projectFn(tile.x, 2.05, tile.z);
+        // Pot 0/3..3/3 counter badge (always shown on pots so player tracks count clearly!)
+        if (item.kind === 'pot' && !item.burned) {
+          const count = item.ingredients?.length || 0;
+          const isReady = count >= 3 && item.cookProgress >= 1;
+          const pt = projectFn(tile.x, 2.38, tile.z);
           if (pt) {
+            const key = `potcnt:${dt.i}`;
+            seen.add(key);
+            const rec = getOrCreateWorldNode(key, 'pot_badge');
+            placeWorldAnchor(rec, pt.x, pt.y);
+            const txt = isReady ? '3/3 • SIAP!' : `${count}/3`;
+            if (rec.lastText !== txt) {
+              rec.lastText = txt;
+              rec.el.textContent = txt;
+            }
+            const cls = isReady ? 'w-pot-badge ready' : 'w-pot-badge';
+            if (rec.lastClass !== cls) {
+              rec.lastClass = cls;
+              rec.el.className = cls;
+            }
+          }
+        }
+
+        // Cooking / 2-Phase Burn Countdown (Phase 1: ancang-ancang, Phase 2: danger <= 5.5s!)
+        if ((item.kind === 'pot' || item.kind === 'pan') && item.ingredients.length > 0 && !item.burned) {
+          const pt = projectFn(tile.x, 1.98, tile.z);
+          if (pt) {
+            const needed = item.kind === 'pot' ? 3 : 1;
             if (item.cookProgress < 1) {
               const key = `cook:${dt.i}`;
               seen.add(key);
@@ -834,32 +1019,35 @@ export function createHud(root, actions) {
                 rec.lastBg = bg;
                 rec.fillEl.style.background = bg;
               }
-            } else if (item.burnProgress > 0.05) {
+            } else if (!snap.isTutorial && item.ingredients.length >= needed && (item.burnTimeTotal || 0) > 0) {
+              const left = Math.max(0, item.burnTimeLeft ?? item.burnTimeTotal * (1 - item.burnProgress));
+              const isDanger = left <= BURN_DANGER_SECS;
+              const pctLeft = Math.max(0, Math.min(1, left / item.burnTimeTotal));
               const key = `burn:${dt.i}`;
               seen.add(key);
-              const rec = getOrCreateWorldNode(key, 'progress');
+              const rec = getOrCreateWorldNode(key, 'burn_timer');
               placeWorldAnchor(rec, pt.x, pt.y);
-              const wStr = `${Math.round(item.burnProgress * 1000) / 10}%`;
+              const cls = isDanger ? 'w-burn-timer phase-danger' : 'w-burn-timer phase-prep';
+              if (rec.lastClass !== cls) {
+                rec.lastClass = cls;
+                rec.el.className = cls;
+              }
+              const wStr = `${(pctLeft * 100).toFixed(1)}%`;
               if (rec.lastW !== wStr) {
                 rec.lastW = wStr;
                 rec.fillEl.style.width = wStr;
               }
-              const bg = item.burnProgress > 0.45 ? '#ef4444' : '#fbbf24';
+              const bg = isDanger ? '#ef4444' : '#f59e0b';
               if (rec.lastBg !== bg) {
                 rec.lastBg = bg;
                 rec.fillEl.style.background = bg;
               }
-              if (item.burnProgress > 0.45) {
-                const wKey = `warn:${dt.i}`;
-                seen.add(wKey);
-                const wRec = getOrCreateWorldNode(wKey, 'alert');
-                placeWorldAnchor(wRec, pt.x, pt.y - 12);
-                if (wRec.lastText !== '⚠️') {
-                  wRec.lastText = '⚠️';
-                  wRec.el.textContent = '⚠️';
-                }
+              const lblText = isDanger ? `🔥 BAHAYA ${left.toFixed(1)}s` : `⏳ ${left.toFixed(1)}s`;
+              if (rec.lastText !== lblText) {
+                rec.lastText = lblText;
+                rec.el._lbl.textContent = lblText;
               }
-            } else {
+            } else if (item.kind === 'pan') {
               const key = `ready:${dt.i}`;
               seen.add(key);
               const rec = getOrCreateWorldNode(key, 'tag');
@@ -900,8 +1088,9 @@ export function createHud(root, actions) {
       }
     }
 
-    // Player name tags (reads smooth displayChefs directly)
+    // Player name tags, status badges (stun/jambak), active emotes & quick-chat bubbles
     const chefsList = displayChefs || snap.chefs;
+    const emoteIcons = { angry: '😡', cry: '😭', happy: '😄', cool: '😎', fire: '🔥', panic: '😱' };
     for (let i = 0; i < chefsList.length; i++) {
       const c = chefsList[i];
       const pt = projectFn(c.x, 2.38, c.z);
@@ -910,13 +1099,47 @@ export function createHud(root, actions) {
         seen.add(key);
         const rec = getOrCreateWorldNode(key, 'tag');
         placeWorldAnchor(rec, pt.x, pt.y);
-        if (rec.lastText !== c.name) {
-          rec.lastText = c.name;
-          rec.el.textContent = c.name;
+        const statusPrefix = (c.stunTimer || 0) > 0 ? '💫 ' : (c.rootTimer || 0) > 0 ? '✋ ' : '';
+        const nameTxt = `${statusPrefix}${c.name}`;
+        if (rec.lastText !== nameTxt) {
+          rec.lastText = nameTxt;
+          rec.el.textContent = nameTxt;
         }
         if (rec.lastColor !== c.color) {
           rec.lastColor = c.color;
           rec.el.style.color = c.color;
+        }
+      }
+      if (c.activeEmote && emoteIcons[c.activeEmote]) {
+        const ept = projectFn(c.x, 3.05, c.z);
+        if (ept) {
+          const eKey = `emo:${c.id}`;
+          seen.add(eKey);
+          const eRec = getOrCreateWorldNode(eKey, 'emote');
+          placeWorldAnchor(eRec, ept.x, ept.y);
+          const icon = emoteIcons[c.activeEmote];
+          if (eRec.lastText !== icon) {
+            eRec.lastText = icon;
+            eRec.el.textContent = icon;
+          }
+        }
+      }
+      if (quickChats && quickChats.has(c.id)) {
+        const qc = quickChats.get(c.id);
+        if (qc.expiresAt > now) {
+          const qpt = projectFn(c.x, 3.35, c.z);
+          if (qpt) {
+            const qKey = `qc:${c.id}`;
+            seen.add(qKey);
+            const qRec = getOrCreateWorldNode(qKey, 'chat');
+            placeWorldAnchor(qRec, qpt.x, qpt.y);
+            if (qRec.lastText !== qc.text) {
+              qRec.lastText = qc.text;
+              qRec.el.textContent = qc.text;
+            }
+          }
+        } else {
+          quickChats.delete(c.id);
         }
       }
     }
@@ -963,12 +1186,18 @@ export function createHud(root, actions) {
     showCustomerBurst,
     updateTransport,
     updatePlayHud,
+    toggleQuickChat: () => {
+      if (screen !== 'play' || !hudRefs?.qchatPop) return;
+      quickChatOpen = !quickChatOpen;
+      hudRefs.qchatPop.style.display = quickChatOpen ? 'flex' : 'none';
+    },
     renderGameOver: (snap) => {
       screen = 'gameover';
       worldLayer.innerHTML = '';
       renderGameOver(snap);
     },
     getSelectedLevel: () => selectedLevel,
+    getSelectedDifficulty: () => selectedDifficulty,
     getSelectedChef: () => selectedChef,
   };
 }

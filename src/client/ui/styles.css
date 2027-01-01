@@ -314,9 +314,236 @@ body {
 
 .chef-picker {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 6px;
   margin-top: 9px;
+  max-height: 112px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.mode-toggle-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.mode-pill {
+  pointer-events: auto;
+  cursor: pointer;
+  flex: 1;
+  padding: 6px 8px;
+  border-radius: 10px;
+  border: 1.5px solid rgba(255, 225, 185, 0.2);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-cream);
+  font-family: 'Fredoka', sans-serif;
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: all 0.14s ease;
+}
+
+.mode-pill.active.normal {
+  border-color: #34d399;
+  background: rgba(16, 185, 129, 0.22);
+  color: #a7f3d0;
+}
+
+.mode-pill.active.hard {
+  border-color: #fb7185;
+  background: rgba(244, 63, 94, 0.26);
+  color: #fecdd3;
+}
+
+.ing-chip svg {
+  width: 20px;
+  height: 20px;
+  display: block;
+}
+
+.target-pill {
+  font-family: 'Fredoka', sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 5px 11px;
+  border-radius: 99px;
+  background: rgba(15, 10, 10, 0.72);
+  border: 1.5px solid rgba(253, 224, 71, 0.55);
+  color: #fef08a;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.buff-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.buff-badge {
+  font-family: 'Fredoka', sans-serif;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: rgba(15, 10, 10, 0.78);
+  color: #fff;
+  border: 1.5px solid currentColor;
+  white-space: nowrap;
+}
+
+.hud-social-dock {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  z-index: 15;
+  pointer-events: none;
+}
+
+.dock-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  pointer-events: auto;
+  background: rgba(24, 15, 12, 0.72);
+  backdrop-filter: blur(8px);
+  border: 1.5px solid rgba(255, 225, 185, 0.22);
+  border-radius: 14px;
+  padding: 4px 6px;
+}
+
+.dock-btn {
+  pointer-events: auto;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 4px 7px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-family: 'Fredoka', sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  transition: transform 0.1s ease, background 0.12s ease, opacity 0.12s ease;
+}
+
+.dock-btn:hover { background: rgba(255, 255, 255, 0.18); transform: translateY(-1px); }
+.dock-btn.on-cd { opacity: 0.45; }
+.dock-key {
+  font-size: 9.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.45);
+  color: #fde68a;
+}
+
+.quick-chat-pop {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  justify-content: flex-end;
+  pointer-events: auto;
+  max-width: 310px;
+  background: rgba(20, 12, 10, 0.88);
+  border: 1.5px solid rgba(253, 224, 71, 0.4);
+  border-radius: 12px;
+  padding: 6px;
+}
+
+.w-pot-badge {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  font-family: 'Fredoka', sans-serif;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(15, 10, 10, 0.82);
+  color: #fde68a;
+  border: 1.5px solid rgba(253, 224, 71, 0.75);
+  white-space: nowrap;
+}
+
+.w-pot-badge.ready {
+  color: #4ade80;
+  border-color: #4ade80;
+  background: rgba(5, 46, 22, 0.86);
+}
+
+.w-burn-timer {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  width: 72px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.w-burn-bar {
+  width: 100%;
+  height: 7px;
+  border-radius: 99px;
+  background: rgba(15, 10, 10, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  overflow: hidden;
+}
+
+.w-burn-bar > div {
+  height: 100%;
+  transition: width 0.08s linear;
+}
+
+.w-burn-label {
+  font-family: 'Fredoka', sans-serif;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: rgba(15, 10, 10, 0.84);
+  color: #fde68a;
+  white-space: nowrap;
+}
+
+.w-burn-timer.phase-danger .w-burn-label {
+  color: #fecaca;
+  background: rgba(185, 28, 28, 0.92);
+  animation: pulsePop 0.35s ease infinite alternate;
+}
+
+.w-emote {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  font-size: 24px;
+  background: rgba(255, 253, 249, 0.94);
+  border: 2px solid #fbbf24;
+  border-radius: 99px;
+  padding: 2px 7px;
+  box-shadow: 0 5px 14px rgba(0, 0, 0, 0.35);
+}
+
+.w-chat {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  font-family: 'Fredoka', sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(255, 253, 249, 0.95);
+  color: #291a12;
+  border: 2px solid #38bdf8;
+  border-radius: 10px;
+  padding: 3px 8px;
+  white-space: nowrap;
+  box-shadow: 0 5px 14px rgba(0, 0, 0, 0.35);
 }
 
 .chef-pick {

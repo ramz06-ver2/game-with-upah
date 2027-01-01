@@ -2,6 +2,7 @@
 import * as THREE from 'three';
 
 const matCache = new Map();
+const texCache = new Map();
 function stdMat(key, opts) {
   if (!matCache.has(key)) {
     matCache.set(key, new THREE.MeshStandardMaterial(opts));
@@ -13,6 +14,108 @@ function physMat(key, opts) {
     matCache.set(key, new THREE.MeshPhysicalMaterial(opts));
   }
   return matCache.get(key);
+}
+
+function getMeatTexture(state) {
+  const key = `meatTex_${state}`;
+  if (texCache.has(key)) return texCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d');
+
+  if (state === 'raw' || state === 'chopped') {
+    ctx.fillStyle = state === 'raw' ? '#c92e36' : '#d24349';
+    ctx.fillRect(0, 0, 128, 128);
+    // Rich beef speckles & marbling veins
+    for (let i = 0; i < 65; i++) {
+      ctx.fillStyle = i % 3 === 0 ? 'rgba(130, 18, 24, 0.35)' : 'rgba(255, 224, 226, 0.28)';
+      const rx = (i * 47) % 128;
+      const ry = (i * 83) % 128;
+      ctx.beginPath();
+      ctx.ellipse(rx, ry, 5 + (i % 7), 2 + (i % 4), (i * 0.7) % Math.PI, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (state === 'raw') {
+      ctx.strokeStyle = 'rgba(255, 242, 238, 0.72)';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(18, 26);
+      ctx.quadraticCurveTo(64, 52, 108, 28);
+      ctx.moveTo(22, 86);
+      ctx.quadraticCurveTo(66, 66, 104, 96);
+      ctx.stroke();
+    }
+  } else if (state === 'cooked') {
+    ctx.fillStyle = '#6f3216';
+    ctx.fillRect(0, 0, 128, 128);
+    for (let i = 0; i < 90; i++) {
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(56, 22, 8, 0.38)' : 'rgba(168, 92, 42, 0.3)';
+      ctx.beginPath();
+      ctx.arc((i * 37) % 128, (i * 61) % 128, 2 + (i % 4), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Crisp dark seared grill marks
+    ctx.fillStyle = 'rgba(28, 12, 6, 0.85)';
+    for (let y = 18; y < 118; y += 26) {
+      ctx.fillRect(6, y, 116, 9);
+    }
+  } else {
+    ctx.fillStyle = '#1b1716';
+    ctx.fillRect(0, 0, 128, 128);
+    ctx.strokeStyle = 'rgba(234, 88, 12, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(20, 30);
+    ctx.lineTo(54, 58);
+    ctx.lineTo(88, 42);
+    ctx.moveTo(42, 92);
+    ctx.lineTo(78, 70);
+    ctx.lineTo(108, 86);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  texCache.set(key, tex);
+  return tex;
+}
+
+function buildSculptedPatty(state = 'cooked', radius = 0.25, height = 0.1) {
+  const g = new THREE.Group();
+  const isBurned = state === 'burned';
+  const pts = [
+    new THREE.Vector2(0, 0),
+    new THREE.Vector2(radius * 0.88, 0),
+    new THREE.Vector2(radius, height * 0.28),
+    new THREE.Vector2(radius, height * 0.72),
+    new THREE.Vector2(radius * 0.88, height),
+    new THREE.Vector2(0, height),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 22);
+  const pMat = physMat(`pattyHD_${state}`, {
+    color: isBurned ? '#292524' : '#ffffff',
+    map: getMeatTexture(state),
+    roughness: state === 'cooked' ? 0.36 : isBurned ? 0.92 : 0.4,
+    metalness: 0.02,
+    clearcoat: isBurned ? 0.0 : state === 'cooked' ? 0.48 : 0.35,
+    clearcoatRoughness: 0.25,
+  });
+  const mesh = new THREE.Mesh(geo, pMat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  g.add(mesh);
+
+  if (state === 'cooked') {
+    const grillMat = stdMat('grillMark', { color: '#241008', roughness: 0.72 });
+    for (const zOff of [-0.095, 0, 0.095]) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(radius * 1.45, 0.012, 0.028), grillMat);
+      bar.position.set(0, height + 0.002, zOff);
+      bar.scale.x = zOff === 0 ? 1.0 : 0.82;
+      g.add(bar);
+    }
+  }
+  return g;
 }
 
 export function createIngredientMesh(type, state = 'raw') {
@@ -107,27 +210,50 @@ export function createIngredientMesh(type, state = 'raw') {
     }
   } else if (type === 'meat') {
     if (state === 'raw') {
-      const m = new THREE.Mesh(
-        new THREE.BoxGeometry(0.38, 0.2, 0.28),
-        stdMat('meatRaw', { color: '#dc4a4a', roughness: 0.45 })
+      // Sculpted organic ribeye/steak slab with glossy marbling & curved fat rim
+      const steakShape = new THREE.Shape();
+      steakShape.moveTo(-0.22, -0.06);
+      steakShape.bezierCurveTo(-0.26, 0.14, -0.06, 0.2, 0.12, 0.15);
+      steakShape.bezierCurveTo(0.28, 0.1, 0.26, -0.1, 0.12, -0.16);
+      steakShape.bezierCurveTo(-0.04, -0.22, -0.18, -0.2, -0.22, -0.06);
+
+      const fatGeo = new THREE.ExtrudeGeometry(steakShape, {
+        depth: 0.12,
+        bevelEnabled: true,
+        bevelThickness: 0.028,
+        bevelSize: 0.028,
+        bevelSegments: 3,
+      });
+      fatGeo.rotateX(Math.PI / 2);
+      const fatMesh = new THREE.Mesh(fatGeo, stdMat('meatFatRim', { color: '#fff1f2', roughness: 0.45 }));
+      fatMesh.position.y = 0.145;
+      fatMesh.castShadow = true;
+      g.add(fatMesh);
+
+      const meatGeo = new THREE.ExtrudeGeometry(steakShape, {
+        depth: 0.132,
+        bevelEnabled: true,
+        bevelThickness: 0.02,
+        bevelSize: 0.015,
+        bevelSegments: 3,
+      });
+      meatGeo.rotateX(Math.PI / 2);
+      meatGeo.scale(0.86, 1.0, 0.86);
+      const meatMesh = new THREE.Mesh(
+        meatGeo,
+        physMat('meatRawHD', {
+          map: getMeatTexture('raw'),
+          roughness: 0.34,
+          clearcoat: 0.55,
+          clearcoatRoughness: 0.22,
+        })
       );
-      m.position.y = 0.11;
-      m.castShadow = true;
-      g.add(m);
-      const fat = new THREE.Mesh(
-        new THREE.BoxGeometry(0.16, 0.21, 0.08),
-        stdMat('meatFat', { color: '#ffe4e6', roughness: 0.5 })
-      );
-      fat.position.set(0.06, 0.11, 0.02);
-      g.add(fat);
+      meatMesh.position.set(0, 0.155, 0);
+      meatMesh.castShadow = true;
+      g.add(meatMesh);
     } else {
-      const col = state === 'cooked' ? '#6b3315' : state === 'burned' ? '#1c1917' : '#d9534f';
-      const patty = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.24, 0.24, 0.095, 18),
-        stdMat(`patty_${state}`, { color: col, roughness: state === 'cooked' ? 0.55 : 0.42 })
-      );
-      patty.position.y = 0.06;
-      patty.castShadow = true;
+      const patty = buildSculptedPatty(state, 0.25, state === 'chopped' ? 0.115 : 0.1);
+      patty.position.y = 0.015;
       g.add(patty);
     }
   } else if (type === 'bun') {
@@ -353,14 +479,10 @@ export function createPlateMesh(plateState) {
         g.add(lm);
         y += 0.04;
       } else if (type === 'meat') {
-        const pm = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.25, 0.25, 0.085, 18),
-          stdMat('patty_cooked', { color: '#6b3315', roughness: 0.55 })
-        );
-        pm.position.y = y + 0.04;
-        pm.castShadow = true;
+        const pm = buildSculptedPatty('cooked', 0.26, 0.09);
+        pm.position.y = y;
         g.add(pm);
-        y += 0.085;
+        y += 0.092;
       } else if (type === 'cheese') {
         const ch = new THREE.Mesh(
           new THREE.BoxGeometry(0.38, 0.032, 0.38),

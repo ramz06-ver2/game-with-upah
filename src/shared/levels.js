@@ -64,6 +64,7 @@ export const LEVEL_DEFS = [
     subtitle: 'Sup & Salad Klasik',
     difficulty: 1,
     duration: 180,
+    targetOrders: { normal: 6, hard: 10 },
     starThresholds: [140, 280, 420],
     recipes: ['tomato_soup', 'onion_soup', 'garden_salad'],
     orderInterval: 17,
@@ -91,9 +92,9 @@ export const LEVEL_DEFS = [
       '#.........#',
       'C.........P',
       'C.........P',
-      'E.........V',
+      'V.........V',
       'X.........R',
-      '#W#W#P#P###',
+      '#W#W#P#PE##',
     ],
     spawns: [
       { col: 3.5, row: 2.5 },
@@ -108,6 +109,7 @@ export const LEVEL_DEFS = [
     subtitle: 'Sabuk Conveyor Cepat',
     difficulty: 2,
     duration: 180,
+    targetOrders: { normal: 7, hard: 11 },
     starThresholds: [170, 340, 500],
     recipes: ['classic_burger', 'cheese_burger', 'deluxe_burger'],
     orderInterval: 16,
@@ -152,6 +154,7 @@ export const LEVEL_DEFS = [
     subtitle: 'Pulau Terbelah & Lempar',
     difficulty: 3,
     duration: 180,
+    targetOrders: { normal: 8, hard: 12 },
     starThresholds: [190, 380, 560],
     recipes: ['tomato_soup', 'garden_salad', 'cheese_burger', 'deluxe_burger'],
     orderInterval: 15,
@@ -195,7 +198,7 @@ export const LEVEL_DEFS = [
 
 export const LEVEL_MAP = Object.fromEntries(LEVEL_DEFS.map((l) => [l.id, l]));
 
-export function parseLevelGrid(levelDef) {
+export function parseLevelGrid(levelDef, difficultyMode = 'normal') {
   const rows = levelDef.grid.length;
   const cols = levelDef.grid[0].length;
   const tiles = [];
@@ -219,6 +222,23 @@ export function parseLevelGrid(levelDef) {
         fireSpreadTimer: 0,
         conveyorProgress: 0,
       });
+    }
+  }
+
+  // Normal mode = 1 serving window (keep rightmost); Hard mode = 2 serving windows (left + right)
+  if (difficultyMode !== 'hard') {
+    const serveIndices = [];
+    for (let i = 0; i < tiles.length; i++) {
+      if (tiles[i].type === TILE_TYPE.SERVING) serveIndices.push(i);
+    }
+    if (serveIndices.length > 1) {
+      let keepIdx = serveIndices[serveIndices.length - 1];
+      for (const idx of serveIndices) {
+        if (tiles[idx].col > tiles[keepIdx].col) keepIdx = idx;
+      }
+      for (const idx of serveIndices) {
+        if (idx !== keepIdx) tiles[idx].type = TILE_TYPE.COUNTER;
+      }
     }
   }
 

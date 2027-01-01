@@ -187,11 +187,28 @@ export function createClientNet(callbacks) {
       if (room?.hostId !== playerId) callbacks.onSnapshot?.(msg.snapshot);
     } else if (msg.type === 'events') {
       if (room?.hostId !== playerId) callbacks.onEvents?.(msg.events);
+    } else if (msg.type === 'quick_chat') {
+      callbacks.onQuickChat?.({ chefId: msg.chefId, name: msg.name, text: msg.text });
     } else if (msg.type === 'guest_input') {
       if (!hostSim || room?.hostId !== playerId) return;
       if (msg.state) hostSim.applyClientState(peerId, msg.state);
       if (msg.input) hostSim.setInput(peerId, msg.input);
       if (msg.action) hostSim.triggerAction(peerId, msg.action, msg.state || null);
+    } else if (msg.type === 'emote') {
+      if (!hostSim || room?.hostId !== playerId) return;
+      hostSim.triggerEmote(peerId, msg.emoteId);
+    } else if (msg.type === 'social_action') {
+      if (!hostSim || room?.hostId !== playerId) return;
+      hostSim.triggerSocialAction(peerId, msg.kind);
+    } else if (msg.type === 'player_ready') {
+      if (!room || room.hostId !== playerId) return;
+      room = {
+        ...room,
+        players: room.players.map((p) => (p.id === peerId ? { ...p, ready: Boolean(msg.ready) } : p)),
+      };
+      hostSendToGuests('room_state', { room }, 'reliable');
+      rtBroadcast('room_state', { room });
+      callbacks.onRoomUpdate?.(room, playerId);
     }
   }
 
@@ -388,6 +405,8 @@ export function createClientNet(callbacks) {
           callbacks.onSnapshot?.(msg.snapshot);
         } else if (msg.type === 'events') {
           callbacks.onEvents?.(msg.events);
+        } else if (msg.type === 'quick_chat') {
+          callbacks.onQuickChat?.({ chefId: msg.chefId, name: msg.name, text: msg.text });
         } else if (msg.type === 'error') {
           callbacks.onError?.(msg.message);
         }
@@ -490,7 +509,7 @@ export function createClientNet(callbacks) {
         color: p.color,
         chefStyle: p.chefStyle,
       })),
-      { tutorial: Boolean(room.isTutorial) }
+      { tutorial: Boolean(room.isTutorial), difficulty: room.difficulty === 'hard' ? 'hard' : 'normal' }
     );
 
     const initialSnap = hostSim.getSnapshot();
@@ -580,6 +599,7 @@ export function createClientNet(callbacks) {
                 color,
                 chefStyle,
                 isHost: false,
+                ready: false,
               },
             ],
           };
@@ -701,6 +721,31 @@ export function createClientNet(callbacks) {
         if (payload.action) hostSim.triggerAction(payload.fromId, payload.action, payload.state || null);
       });
 
+      ch.on('broadcast', { event: 'emote' }, ({ payload }) => {
+        if (!hostSim || !payload || room?.hostId !== playerId) return;
+        hostSim.triggerEmote(payload.fromId, payload.emoteId);
+      });
+
+      ch.on('broadcast', { event: 'social_action' }, ({ payload }) => {
+        if (!hostSim || !payload || room?.hostId !== playerId) return;
+        hostSim.triggerSocialAction(payload.fromId, payload.kind);
+      });
+
+      ch.on('broadcast', { event: 'quick_chat' }, ({ payload }) => {
+        if (!payload?.text) return;
+        callbacks.onQuickChat?.({ chefId: payload.chefId, name: payload.name, text: payload.text });
+      });
+
+      ch.on('broadcast', { event: 'player_ready' }, ({ payload }) => {
+        if (!room || room.hostId !== playerId || !payload?.fromId) return;
+        room = {
+          ...room,
+          players: room.players.map((p) => (p.id === payload.fromId ? { ...p, ready: Boolean(payload.ready) } : p)),
+        };
+        rtBroadcast('room_state', { room });
+        callbacks.onRoomUpdate?.(room, playerId);
+      });
+
       ch.on('broadcast', { event: 'player_leave' }, ({ payload }) => {
         if (!room || !payload?.id) return;
         closePeer(payload.id);
@@ -794,15 +839,16 @@ export function createClientNet(callbacks) {
   // =========================================================================
   // PUBLIC API
   // =========================================================================
-  async function createRoom(name, levelId, chefStyle = DEFAULT_CHEF_STYLES[0], isTutorial = false) {
+  async function createRoom(name, levelId, chefStyle = DEFAULT_CHEF_STYLES[0], isTutorial = false, difficulty = 'normal') {
     const cleanName = String(name || 'Koki').trim().slice(0, 14) || 'Koki';
     const validLevel = LEVEL_MAP[levelId] ? levelId : LEVEL_DEFS[0].id;
     const validStyle = DEFAULT_CHEF_STYLES.includes(chefStyle) ? chefStyle : DEFAULT_CHEF_STYLES[0];
+    const diff = difficulty === 'hard' ? 'hard' : 'normal';
 
     if (shouldTryDirectWS()) {
       try {
         await connectDirectWS();
-        sendWS({ type: 'create_room', name: cleanName, levelId: validLevel, chefStyle: validStyle, isTutorial });
+        sendWS({ type: 'create_room', name: cleanName, levelId: validLevel, chefStyle: validStyle, isTutorial, difficulty: diff });
         return;
       } catch {
         // Seamless fallback to WebRTC + Supabase Realtime WSS
@@ -817,11 +863,13 @@ export function createClientNet(callbacks) {
       color: CHEF_COLORS[0],
       chefStyle: validStyle,
       isHost: true,
+      ready: true,
     };
     room = {
       code,
       hostId: playerId,
       levelId: validLevel,
+      difficulty: diff,
       isTutorial: Boolean(isTutorial),
       status: 'lobby',
       players: [me],
@@ -871,6 +919,46 @@ export function createClientNet(callbacks) {
     }
   }
 
+  function setDifficulty(diff) {
+    const next = diff === 'hard' ? 'hard' : 'normal';
+    if (mode === 'online_ws') {
+      sendWS({ type: 'set_difficulty', difficulty: next });
+    } else if (mode === 'online_rt' && room && room.hostId === playerId) {
+      room = { ...room, difficulty: next };
+      rtBroadcast('room_state', { room });
+      callbacks.onRoomUpdate?.(room, playerId);
+    }
+  }
+
+  function toggleReady() {
+    if (!room || room.status !== 'lobby') return;
+    if (mode === 'online_ws') {
+      sendWS({ type: 'toggle_ready' });
+    } else if (mode === 'online_rt') {
+      const me = room.players.find((p) => p.id === playerId);
+      const next = !me?.ready;
+      if (room.hostId === playerId) {
+        room = {
+          ...room,
+          players: room.players.map((p) => (p.id === playerId ? { ...p, ready: next } : p)),
+        };
+        rtBroadcast('room_state', { room });
+        callbacks.onRoomUpdate?.(room, playerId);
+      } else {
+        const hostPeer = peers.get(room.hostId);
+        if (hostPeer?.ready && hostPeer.reliable?.readyState === 'open') {
+          try {
+            hostPeer.reliable.send(JSON.stringify({ type: 'player_ready', ready: next }));
+            return;
+          } catch {
+            hostPeer.ready = false;
+          }
+        }
+        rtBroadcast('player_ready', { fromId: playerId, ready: next });
+      }
+    }
+  }
+
   function startOnlineGame() {
     if (mode === 'online_ws') {
       sendWS({ type: 'start_game' });
@@ -879,16 +967,24 @@ export function createClientNet(callbacks) {
     }
   }
 
-  function restartGame(levelId, isTutorial) {
+  function restartGame(levelId, isTutorial, difficulty) {
+    const nextDiff = difficulty === 'hard' ? 'hard' : difficulty === 'normal' ? 'normal' : room?.difficulty || 'normal';
     if (mode === 'solo') {
       const p0 = room?.players?.[0];
       const nextTut = typeof isTutorial === 'boolean' ? isTutorial : Boolean(room?.isTutorial);
-      startSolo(levelId || soloSim?.sim.levelId || 'bistro_sunlit', p0?.name || 'Koki', p0?.chefStyle, nextTut);
+      startSolo(levelId || soloSim?.sim.levelId || 'bistro_sunlit', p0?.name || 'Koki', p0?.chefStyle, nextTut, nextDiff);
     } else if (mode === 'online_ws') {
       if (typeof isTutorial === 'boolean') sendWS({ type: 'set_tutorial', isTutorial });
+      sendWS({ type: 'set_difficulty', difficulty: nextDiff });
       sendWS({ type: 'restart_game' });
     } else if (mode === 'online_rt') {
-      if (typeof isTutorial === 'boolean' && room) room = { ...room, isTutorial };
+      if (room) {
+        room = {
+          ...room,
+          difficulty: nextDiff,
+          ...(typeof isTutorial === 'boolean' ? { isTutorial } : {}),
+        };
+      }
       hostStartMatch();
     }
   }
@@ -899,7 +995,11 @@ export function createClientNet(callbacks) {
     } else if (mode === 'online_rt' && room && room.hostId === playerId) {
       stopHostLoop();
       hostSim = null;
-      room = { ...room, status: 'lobby' };
+      room = {
+        ...room,
+        status: 'lobby',
+        players: room.players.map((p) => ({ ...p, ready: p.id === room.hostId })),
+      };
       rtBroadcast('returned_lobby', { room });
       callbacks.onReturnLobby?.(room, playerId);
     } else {
@@ -922,19 +1022,20 @@ export function createClientNet(callbacks) {
     mode = 'idle';
   }
 
-  function startSolo(levelId, playerName = 'Chef', chefStyle = DEFAULT_CHEF_STYLES[0], isTutorial = false) {
+  function startSolo(levelId, playerName = 'Chef', chefStyle = DEFAULT_CHEF_STYLES[0], isTutorial = false, difficulty = 'normal') {
     leave();
     resetInputThrottle();
     mode = 'solo';
     activeChefIdx = 0;
     playerId = 'p1';
+    const diff = difficulty === 'hard' ? 'hard' : 'normal';
     const partnerStyle = DEFAULT_CHEF_STYLES.find((s) => s !== chefStyle) || DEFAULT_CHEF_STYLES[1];
     const players = [
-      { id: 'p1', name: playerName, color: CHEF_COLORS[0], chefStyle },
-      { id: 'p2', name: 'Partner', color: CHEF_COLORS[1], chefStyle: partnerStyle },
+      { id: 'p1', name: playerName, color: CHEF_COLORS[0], chefStyle, isHost: true, ready: true },
+      { id: 'p2', name: 'Partner', color: CHEF_COLORS[1], chefStyle: partnerStyle, isHost: false, ready: true },
     ];
-    room = { code: 'SOLO', hostId: 'p1', levelId, isTutorial: Boolean(isTutorial), status: 'playing', players };
-    soloSim = createKitchenSim(levelId, players, { tutorial: Boolean(isTutorial) });
+    room = { code: 'SOLO', hostId: 'p1', levelId, difficulty: diff, isTutorial: Boolean(isTutorial), status: 'playing', players };
+    soloSim = createKitchenSim(levelId, players, { tutorial: Boolean(isTutorial), difficulty: diff });
     callbacks.onGameStart?.(room, soloSim.getSnapshot(), 'p1', 'solo');
   }
 
@@ -1085,11 +1186,77 @@ export function createClientNet(callbacks) {
     return null;
   }
 
+  function sendEmote(emoteId) {
+    if (mode === 'solo' && soloSim) {
+      const chef = soloSim.sim.chefs[activeChefIdx];
+      if (chef) soloSim.triggerEmote(chef.id, emoteId);
+    } else if (mode === 'online_ws') {
+      sendWS({ type: 'emote', emoteId });
+    } else if (mode === 'online_rt') {
+      if (room?.hostId === playerId && hostSim) {
+        hostSim.triggerEmote(playerId, emoteId);
+      } else {
+        const hostPeer = room ? peers.get(room.hostId) : null;
+        if (hostPeer?.ready && hostPeer.reliable?.readyState === 'open') {
+          try {
+            hostPeer.reliable.send(JSON.stringify({ type: 'emote', emoteId }));
+            return;
+          } catch {
+            hostPeer.ready = false;
+          }
+        }
+        rtBroadcast('emote', { fromId: playerId, emoteId });
+      }
+    }
+  }
+
+  function sendSocialAction(kind) {
+    if (mode === 'solo' && soloSim) {
+      const chef = soloSim.sim.chefs[activeChefIdx];
+      if (chef) soloSim.triggerSocialAction(chef.id, kind);
+    } else if (mode === 'online_ws') {
+      sendWS({ type: 'social_action', kind });
+    } else if (mode === 'online_rt') {
+      if (room?.hostId === playerId && hostSim) {
+        hostSim.triggerSocialAction(playerId, kind);
+      } else {
+        const hostPeer = room ? peers.get(room.hostId) : null;
+        if (hostPeer?.ready && hostPeer.reliable?.readyState === 'open') {
+          try {
+            hostPeer.reliable.send(JSON.stringify({ type: 'social_action', kind }));
+            return;
+          } catch {
+            hostPeer.ready = false;
+          }
+        }
+        rtBroadcast('social_action', { fromId: playerId, kind });
+      }
+    }
+  }
+
+  function sendQuickChat(text) {
+    const clean = String(text || '').trim().slice(0, 32);
+    if (!clean) return;
+    const me = room?.players?.find((p) => p.id === playerId);
+    const payload = { chefId: playerId, name: me?.name || 'Koki', text: clean };
+    if (mode === 'solo') {
+      callbacks.onQuickChat?.(payload);
+    } else if (mode === 'online_ws') {
+      sendWS({ type: 'quick_chat', text: clean });
+    } else if (mode === 'online_rt') {
+      callbacks.onQuickChat?.(payload);
+      hostSendToGuests('quick_chat', payload, 'reliable');
+      rtBroadcast('quick_chat', payload);
+    }
+  }
+
   return {
     createRoom,
     joinRoom,
     selectLevel,
     setTutorial,
+    setDifficulty,
+    toggleReady,
     startOnlineGame,
     startSolo,
     restartGame,
@@ -1098,6 +1265,9 @@ export function createClientNet(callbacks) {
     switchSoloChef,
     sendInput,
     sendAction,
+    sendEmote,
+    sendSocialAction,
+    sendQuickChat,
     stepSolo,
     tickHost,
     getLiveChefs,

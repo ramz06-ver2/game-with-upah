@@ -1,12 +1,16 @@
-// Deterministic cartoon customer profiles matching the 5 HD 3D customer models 1:1
+// Deterministic cartoon customer profiles matching the 9 HD 3D customer models 1:1
 // Mapped from order.id so online multiplayer stays 100% synchronized with zero extra bandwidth.
 
 export const CUSTOMERS = [
-  { id: 0, modelId: 'cust_office', name: 'Pekerja Kantoran', skin: '#f8cfa9', hair: '#2b221e', shirt: '#24354f', accent: '#c93232', style: 'office' },
-  { id: 1, modelId: 'cust_student', name: 'Mahasiswa Foodie', skin: '#f9d4b4', hair: '#4f3524', shirt: '#e5a324', accent: '#e04f3e', style: 'student' },
-  { id: 2, modelId: 'cust_grandma', name: 'Nenek Ramah', skin: '#f7d4be', hair: '#e8e8f0', shirt: '#9e82c4', accent: '#c9a24b', style: 'grandma' },
-  { id: 3, modelId: 'cust_critic', name: 'Kritikus VIP', skin: '#f2c8a8', hair: '#362825', shirt: '#5e212e', accent: '#7a1c32', style: 'critic' },
-  { id: 4, modelId: 'cust_kid', name: 'Bocah Ceria', skin: '#fbd4b6', hair: '#4a2e1b', shirt: '#f26b3a', accent: '#2589cc', style: 'kid' },
+  { id: 0, modelId: 'cust_office', name: 'Pekerja Kantoran', voice: 'male', skin: '#f8cfa9', hair: '#2b221e', shirt: '#24354f', accent: '#c93232', style: 'office' },
+  { id: 1, modelId: 'cust_student', name: 'Mahasiswa Foodie', voice: 'male', skin: '#f9d4b4', hair: '#4f3524', shirt: '#e5a324', accent: '#e04f3e', style: 'student' },
+  { id: 2, modelId: 'cust_grandma', name: 'Nenek Ramah', voice: 'female', skin: '#f7d4be', hair: '#e8e8f0', shirt: '#9e82c4', accent: '#c9a24b', style: 'grandma' },
+  { id: 3, modelId: 'cust_critic', name: 'Kritikus VIP', voice: 'male', skin: '#f2c8a8', hair: '#362825', shirt: '#5e212e', accent: '#7a1c32', style: 'critic' },
+  { id: 4, modelId: 'cust_kid', name: 'Bocah Ceria', voice: 'child', skin: '#fbd4b6', hair: '#4a2e1b', shirt: '#f26b3a', accent: '#2589cc', style: 'kid' },
+  { id: 5, modelId: 'cust_budi', name: 'Mas Budi', voice: 'male', skin: '#ffdbbe', hair: '#26201d', shirt: '#34495E', accent: '#d43737', style: 'budi' },
+  { id: 6, modelId: 'cust_sinta', name: 'Mbak Sinta', voice: 'female', skin: '#ffe0c8', hair: '#8c5535', shirt: '#48B2A0', accent: '#f7bfa8', style: 'sinta' },
+  { id: 7, modelId: 'cust_raka', name: 'Raka', voice: 'male', skin: '#ffdfc4', hair: '#4a3224', shirt: '#F2B705', accent: '#e64539', style: 'raka' },
+  { id: 8, modelId: 'cust_ratna', name: 'Oma Ratna', voice: 'female', skin: '#fce0cc', hair: '#e8e8f0', shirt: '#A3496B', accent: '#d4af55', style: 'ratna' },
 ];
 
 export function getCustomerForOrder(orderId) {
@@ -54,6 +58,28 @@ export function renderCustomerSvg(customer, mood = 'happy') {
       <circle cx="29.5" cy="27" r="4.2" fill="rgba(255,248,220,0.22)" stroke="#e0b341" stroke-width="1.5"/>
       <line x1="19" y1="31.5" x2="29" y2="31.5" stroke="#362825" stroke-width="1.6" stroke-linecap="round"/>
       <polygon points="22,36.5 26,36.5 24,40" fill="#362825"/>
+    `;
+  } else if (customer.style === 'budi') {
+    headgear = `<path d="M12 24 C12 11 36 11 36 24 C32 16 17 16 12 24 Z" fill="${customer.hair}"/><path d="M21 11 Q31 9 35 19" fill="${customer.hair}"/>`;
+    accessory = `
+      <rect x="14.5" y="24" width="7.5" height="5.5" rx="1" fill="rgba(220,245,255,0.35)" stroke="#222" stroke-width="1.3"/>
+      <rect x="26" y="24" width="7.5" height="5.5" rx="1" fill="rgba(220,245,255,0.35)" stroke="#222" stroke-width="1.3"/>
+      <line x1="22" y1="26.5" x2="26" y2="26.5" stroke="#222" stroke-width="1.3"/>
+      <polygon points="20,39 28,39 24,48" fill="#ffffff"/>
+      <polygon points="24,39 22,48 26,48" fill="${customer.accent}"/>
+    `;
+  } else if (customer.style === 'sinta') {
+    headgear = `<path d="M11 27 C11 11 37 11 37 27 Z" fill="${customer.hair}"/><ellipse cx="23" cy="14" rx="14" ry="6" fill="${customer.accent}" transform="rotate(-12 23 14)"/><circle cx="33" cy="12" r="2.6" fill="#e86868"/>`;
+    accessory = `<circle cx="11.5" cy="30" r="1.7" fill="#fffaf5"/><circle cx="36.5" cy="30" r="1.7" fill="#fffaf5"/>`;
+  } else if (customer.style === 'raka') {
+    headgear = `<path d="M12 23 C12 10 36 10 36 23 Z" fill="${customer.accent}"/><rect x="16" y="19" width="21" height="4" rx="2" fill="${customer.shirt}"/>`;
+    accessory = `<line x1="20.5" y1="39" x2="20.5" y2="46" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/><line x1="27.5" y1="39" x2="27.5" y2="46" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>`;
+  } else if (customer.style === 'ratna') {
+    headgear = `<circle cx="24" cy="9.5" r="6" fill="${customer.hair}" stroke="#cbd5e1" stroke-width="0.8"/><line x1="15" y1="13" x2="34" y2="6" stroke="${customer.accent}" stroke-width="1.8"/><circle cx="34" cy="6" r="2" fill="#fffaf5"/><path d="M11 25 C11 11 37 11 37 25 C33 17 15 17 11 25 Z" fill="${customer.hair}"/>`;
+    accessory = `
+      <circle cx="18.5" cy="28.5" r="3.6" fill="rgba(220,245,255,0.3)" stroke="${customer.accent}" stroke-width="1.3"/>
+      <circle cx="29.5" cy="28.5" r="3.6" fill="rgba(220,245,255,0.3)" stroke="${customer.accent}" stroke-width="1.3"/>
+      <path d="M16 40 Q24 44 32 40" stroke="#fff" stroke-width="3" fill="none" stroke-linecap="round"/>
     `;
   } else {
     // kid
