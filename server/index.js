@@ -78,6 +78,7 @@ function roomPayload(room) {
     code: room.code,
     hostId: room.hostId,
     levelId: room.levelId,
+    isTutorial: Boolean(room.isTutorial),
     status: room.status,
     players: room.players.map((p) => ({
       id: p.id,
@@ -94,6 +95,10 @@ function stopRoomLoop(room) {
     clearInterval(room.simTimer);
     room.simTimer = null;
   }
+  if (room.poseTimer) {
+    clearInterval(room.poseTimer);
+    room.poseTimer = null;
+  }
   if (room.snapTimer) {
     clearInterval(room.snapTimer);
     room.snapTimer = null;
@@ -105,7 +110,8 @@ function startMatch(room) {
   room.status = 'playing';
   room.simInstance = createKitchenSim(
     room.levelId,
-    room.players.map((p) => ({ id: p.id, name: p.name, color: p.color, chefStyle: p.chefStyle }))
+    room.players.map((p) => ({ id: p.id, name: p.name, color: p.color, chefStyle: p.chefStyle })),
+    { tutorial: Boolean(room.isTutorial) }
   );
 
   broadcast(room, {
@@ -124,6 +130,7 @@ function startMatch(room) {
     const events = room.simInstance.drainEvents();
     if (events.length > 0) {
       broadcast(room, { type: 'events', events });
+      broadcast(room, { type: 'snapshot', snapshot: room.simInstance.getSnapshot() });
     }
     if (room.simInstance.sim.gameOver) {
       room.status = 'gameover';
@@ -132,10 +139,17 @@ function startMatch(room) {
     }
   }, 1000 / 60);
 
+  // Lean 26 Hz pose updates for smooth motion
+  room.poseTimer = setInterval(() => {
+    if (!room.simInstance) return;
+    broadcast(room, { type: 'pose', pose: room.simInstance.getPosePacket() });
+  }, 38);
+
+  // Full kitchen state sync at 4 Hz (plus immediate broadcast on events above)
   room.snapTimer = setInterval(() => {
     if (!room.simInstance) return;
     broadcast(room, { type: 'snapshot', snapshot: room.simInstance.getSnapshot() });
-  }, 1000 / 20);
+  }, 250);
 }
 
 function leaveCurrentRoom(client) {
@@ -200,10 +214,12 @@ wss.on('connection', (ws) => {
           code,
           hostId: client.id,
           levelId: LEVEL_MAP[msg.levelId] ? msg.levelId : LEVEL_DEFS[0].id,
+          isTutorial: Boolean(msg.isTutorial),
           status: 'lobby',
           players: [client],
           simInstance: null,
           simTimer: null,
+          poseTimer: null,
           snapTimer: null,
         };
         rooms.set(code, room);
@@ -247,7 +263,21 @@ wss.on('connection', (ws) => {
         if (!room || room.hostId !== client.id) return;
         if (!LEVEL_MAP[msg.levelId]) return;
         room.levelId = msg.levelId;
+        if (typeof msg.isTutorial === 'boolean') room.isTutorial = msg.isTutorial;
         broadcast(room, { type: 'room_state', room: roomPayload(room) });
+        break;
+      }
+
+      case 'set_tutorial': {
+        const room = rooms.get(client.roomCode);
+        if (!room || room.hostId !== client.id) return;
+        room.isTutorial = Boolean(msg.isTutorial);
+        broadcast(room, { type: 'room_state', room: roomPayload(room) });
+        break;
+      }
+
+      case 'ping': {
+        send(ws, { type: 'pong', ts: msg.ts });
         break;
       }
 

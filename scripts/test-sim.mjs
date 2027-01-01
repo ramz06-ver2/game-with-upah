@@ -231,4 +231,34 @@ console.log('4) Testing live WebSocket multiplayer server...');
   }
 }
 
+console.log('5) Testing Tutorial Mode (1 of each recipe completes level) & lean pose packet...');
+{
+  const ctrl = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'Tut', color: '#ff0000' }], { tutorial: true });
+  const { sim } = ctrl;
+  assert.equal(sim.isTutorial, true);
+  assert.equal(sim.orders.length, 1);
+  assert.equal(sim.orders[0].recipeId, 'tomato_soup');
+  const pose = ctrl.getPosePacket();
+  assert.ok(pose.chefs[0].vx !== undefined && pose.chefs[0].vz !== undefined, 'Expected vx/vz in pose packet');
+  const snap0 = ctrl.getSnapshot();
+  assert.ok(snap0.tutorialGuide && snap0.tutorialGuide.totalCount === 3, 'Expected tutorialGuide with 3 dishes');
+
+  const serving = sim.tiles.find((t) => t.type === TILE_TYPE.SERVING);
+  const chef = sim.chefs[0];
+  // Serve 1 tomato_soup, 1 onion_soup, 1 garden_salad
+  const dishPlates = [
+    [{ type: 'tomato', state: 'cooked' }, { type: 'tomato', state: 'cooked' }, { type: 'tomato', state: 'cooked' }],
+    [{ type: 'onion', state: 'cooked' }, { type: 'onion', state: 'cooked' }, { type: 'onion', state: 'cooked' }],
+    [{ type: 'lettuce', state: 'chopped' }, { type: 'tomato', state: 'chopped' }],
+  ];
+  for (let i = 0; i < dishPlates.length; i++) {
+    chef.heldItem = { id: 500 + i, kind: 'plate', dirty: false, washProgress: 1, contents: dishPlates[i] };
+    faceTile(sim, chef, serving);
+    ctrl.triggerAction('p1', 'interact');
+  }
+  assert.equal(sim.gameOver, true, 'Expected tutorial level to complete after 1 of each recipe');
+  assert.equal(ctrl.getStarRating(), 3);
+  console.log('   OK (3/3 tutorial recipes completed -> 3 stars!)');
+}
+
 console.log('\nALL TESTS PASSED!');

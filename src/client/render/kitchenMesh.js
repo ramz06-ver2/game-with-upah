@@ -27,33 +27,89 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
   const convTex = makeConveyorTextures();
   const awningTex = makeAwningTextures('#dc2626', '#fff2df');
 
-  // Shared materials
-  const baseMat = new THREE.MeshStandardMaterial({ color: theme.counterBase, roughness: 0.62, metalness: 0.06 });
+  // Shared materials (rich beveled PBR look matching reference diorama)
+  const baseMat = new THREE.MeshStandardMaterial({ color: theme.counterBase, roughness: 0.58, metalness: 0.06 });
+  const baseRecessMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(theme.counterBase).multiplyScalar(0.62),
+    roughness: 0.72,
+  });
+  const basePanelMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(theme.counterBase).multiplyScalar(1.12),
+    roughness: 0.52,
+  });
   const topWoodMat = new THREE.MeshStandardMaterial({
     map: woodTex.map,
     bumpMap: woodTex.bumpMap,
-    bumpScale: 0.025,
+    bumpScale: 0.032,
     roughnessMap: woodTex.roughnessMap,
-    roughness: 0.6,
+    roughness: 0.55,
+  });
+  const woodEdgeMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(theme.counterTop).multiplyScalar(0.76),
+    roughness: 0.65,
   });
   const steelMat = new THREE.MeshStandardMaterial({
     map: steelTex.map,
     bumpMap: steelTex.bumpMap,
-    bumpScale: 0.015,
+    bumpScale: 0.018,
     roughnessMap: steelTex.roughnessMap,
-    metalness: 0.85,
-    roughness: 0.28,
+    metalness: 0.86,
+    roughness: 0.24,
   });
   const crateMat = new THREE.MeshStandardMaterial({
     map: crateTex.map,
     bumpMap: crateTex.bumpMap,
-    bumpScale: 0.04,
-    roughness: 0.78,
+    bumpScale: 0.045,
+    roughness: 0.74,
   });
+  const cratePostMat = new THREE.MeshStandardMaterial({ color: '#9c622b', roughness: 0.7 });
   const trimMat = new THREE.MeshStandardMaterial({ color: theme.trimColor, roughness: 0.68 });
-  const wallMat = new THREE.MeshStandardMaterial({ color: theme.wallColor, roughness: 0.88 });
-  const darkMetalMat = new THREE.MeshStandardMaterial({ color: '#1f2937', metalness: 0.6, roughness: 0.4 });
+  const wallMat = new THREE.MeshStandardMaterial({ color: theme.wallColor, roughness: 0.86 });
+  const darkMetalMat = new THREE.MeshStandardMaterial({ color: '#39424e', metalness: 0.55, roughness: 0.42 });
+  const castIronMat = new THREE.MeshStandardMaterial({ color: '#1b2028', metalness: 0.65, roughness: 0.45 });
+  const ovenGlassMat = new THREE.MeshPhysicalMaterial({
+    color: '#171c24',
+    roughness: 0.14,
+    metalness: 0.2,
+    clearcoat: 0.9,
+  });
   const brassMat = new THREE.MeshStandardMaterial({ color: '#eab308', metalness: 0.88, roughness: 0.22 });
+  const chromeMat = new THREE.MeshStandardMaterial({ color: '#e5edf5', metalness: 0.94, roughness: 0.14 });
+  const waterStreamMat = new THREE.MeshPhysicalMaterial({
+    color: '#b8e8ff',
+    roughness: 0.06,
+    transmission: 0.55,
+    transparent: true,
+    opacity: 0.78,
+  });
+
+  // Helper: adds crisp beveled cabinet with recessed drawer front & brass pull
+  function addDetailedCabinet(station, withTop = true) {
+    const body = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.955, 0.88, TILE * 0.955), baseMat);
+    body.position.y = 0.44;
+    body.castShadow = true;
+    body.receiveShadow = true;
+    station.add(body);
+
+    // Recessed dark frame + inner drawer panel + brass handle on front (+Z)
+    const recess = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.82, 0.56, 0.05), baseRecessMat);
+    recess.position.set(0, 0.46, TILE * 0.465);
+    const panel = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.72, 0.46, 0.05), basePanelMat);
+    panel.position.set(0, 0.46, TILE * 0.478);
+    const pull = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.055, 0.07), brassMat);
+    pull.position.set(0, 0.56, TILE * 0.51);
+    station.add(recess, panel, pull);
+
+    if (withTop) {
+      const underLip = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.98, 0.05, TILE * 0.98), woodEdgeMat);
+      underLip.position.y = 0.905;
+      const top = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.988, 0.12, TILE * 0.988), topWoodMat);
+      top.position.y = 0.985;
+      top.castShadow = true;
+      top.receiveShadow = true;
+      station.add(underLip, top);
+    }
+  }
 
   const worldW = cols * TILE;
   const worldD = rows * TILE;
@@ -214,74 +270,69 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
       station.add(cShadow);
 
       if (t.type === TILE_TYPE.COUNTER || t.type === TILE_TYPE.PLATE_RETURN) {
-        const body = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.9, TILE * 0.96), baseMat);
-        body.position.y = 0.45;
-        body.castShadow = true;
-        body.receiveShadow = true;
-        station.add(body);
-
-        const top = new THREE.Mesh(new THREE.BoxGeometry(TILE * 1.0, 0.14, TILE * 1.0), topWoodMat);
-        top.position.y = 0.97;
-        top.castShadow = true;
-        top.receiveShadow = true;
-        station.add(top);
-
-        // Subtle brass drawer pull
-        const pull = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.05, 0.06), brassMat);
-        pull.position.set(0, 0.62, TILE * 0.49);
-        station.add(pull);
+        addDetailedCabinet(station, true);
 
         if (t.type === TILE_TYPE.PLATE_RETURN) {
           const pad = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.48, 0.48, 0.04, 20),
-            new THREE.MeshStandardMaterial({ color: '#64748b', metalness: 0.5, roughness: 0.35 })
+            new THREE.CylinderGeometry(0.48, 0.5, 0.05, 24),
+            steelMat
           );
-          pad.position.y = 1.06;
+          pad.position.y = 1.07;
+          pad.receiveShadow = true;
           station.add(pad);
         }
       } else if (t.type === TILE_TYPE.CRATE) {
-        const box = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.94, 0.96, TILE * 0.94), crateMat);
-        box.position.y = 0.48;
+        // 3D Slatted wooden crate with raised corner posts & beveled rim
+        const box = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.9, 0.92, TILE * 0.9), crateMat);
+        box.position.y = 0.46;
         box.castShadow = true;
         box.receiveShadow = true;
         station.add(box);
 
-        // Colored ingredient label plate on lid
+        // 4 sturdy corner posts
+        for (const cx of [-1, 1]) {
+          for (const cz of [-1, 1]) {
+            const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.98, 0.14), cratePostMat);
+            post.position.set(cx * (TILE * 0.42), 0.49, cz * (TILE * 0.42));
+            post.castShadow = true;
+            station.add(post);
+          }
+        }
+        // Horizontal wooden slats + top rim frame
+        for (const sy of [0.22, 0.5, 0.78]) {
+          const slat = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.18, TILE * 0.96), crateMat);
+          slat.position.y = sy;
+          station.add(slat);
+        }
+        const lidRim = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.98, 0.09, TILE * 0.98), cratePostMat);
+        lidRim.position.y = 0.96;
+        lidRim.receiveShadow = true;
+        station.add(lidRim);
+
+        // Glossy ingredient preview on lid
         const preview = createIngredientMesh(t.ingredient, 'raw');
-        preview.position.y = 0.96;
-        preview.scale.setScalar(1.18);
+        preview.position.y = 1.01;
+        preview.scale.setScalar(1.22);
         station.add(preview);
       } else if (t.type === TILE_TYPE.CHOPPING) {
-        const body = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.9, TILE * 0.96), baseMat);
-        body.position.y = 0.45;
-        body.castShadow = true;
-        body.receiveShadow = true;
-        station.add(body);
+        addDetailedCabinet(station, true);
 
-        const top = new THREE.Mesh(new THREE.BoxGeometry(TILE * 1.0, 0.14, TILE * 1.0), topWoodMat);
-        top.position.y = 0.97;
-        top.castShadow = true;
-        top.receiveShadow = true;
-        station.add(top);
-
-        // Light oak cutting board
+        // Thick cream-oak beveled cutting board
         const board = new THREE.Mesh(
-          new THREE.BoxGeometry(TILE * 0.78, 0.06, TILE * 0.62),
-          new THREE.MeshStandardMaterial({ color: '#f3d8a8', roughness: 0.65 })
+          new THREE.BoxGeometry(TILE * 0.78, 0.065, TILE * 0.62),
+          new THREE.MeshStandardMaterial({ color: '#f4dfb8', roughness: 0.6 })
         );
-        board.position.y = 1.07;
+        board.position.y = 1.08;
+        board.castShadow = true;
         board.receiveShadow = true;
         station.add(board);
 
         // Chef knife resting beside the board
         const knifeGroup = new THREE.Group();
-        knifeGroup.position.set(0.45, 1.12, 0.16);
+        knifeGroup.position.set(0.45, 1.13, 0.16);
         knifeGroup.rotation.y = -0.35;
-        const blade = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.02, 0.42), steelMat);
-        const khandle = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.03, 0.035, 0.22, 8),
-          darkMetalMat
-        );
+        const blade = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.02, 0.42), chromeMat);
+        const khandle = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.035, 0.22, 8), castIronMat);
         khandle.rotation.x = Math.PI / 2;
         khandle.position.z = 0.28;
         knifeGroup.add(blade, khandle);
@@ -294,72 +345,125 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
         body.receiveShadow = true;
         station.add(body);
 
-        const top = new THREE.Mesh(new THREE.BoxGeometry(TILE * 1.0, 0.14, TILE * 1.0), steelMat);
+        // Recessed dark glass oven window + silver handle on front
+        const doorFrame = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.82, 0.52, 0.06), castIronMat);
+        doorFrame.position.set(0, 0.36, TILE * 0.465);
+        const ovenGlass = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.68, 0.36, 0.06), ovenGlassMat);
+        ovenGlass.position.set(0, 0.34, TILE * 0.478);
+        const ovenHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, TILE * 0.62, 10), chromeMat);
+        ovenHandle.rotation.z = Math.PI / 2;
+        ovenHandle.position.set(0, 0.57, TILE * 0.52);
+        station.add(doorFrame, ovenGlass, ovenHandle);
+
+        const top = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.988, 0.14, TILE * 0.988), steelMat);
         top.position.y = 0.97;
         top.castShadow = true;
         top.receiveShadow = true;
         station.add(top);
 
-        // Glowing induction / gas burner ring
+        // Dark recessed stove well
+        const well = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.78, 0.03, TILE * 0.78), castIronMat);
+        well.position.y = 1.035;
+        station.add(well);
+
+        // Glowing gas burner ring
         const burnerMat = new THREE.MeshStandardMaterial({
           color: '#1e293b',
-          emissive: '#ff5500',
-          emissiveIntensity: 0.45,
+          emissive: '#ff5a00',
+          emissiveIntensity: 0.65,
           roughness: 0.3,
         });
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.36, 0.048, 10, 24), burnerMat);
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.045, 10, 24), burnerMat);
         ring.rotation.x = Math.PI / 2;
-        ring.position.y = 1.05;
+        ring.position.y = 1.055;
         station.add(ring);
         vis.burnerMat = burnerMat;
 
-        // Oven knobs
-        for (let k = -1; k <= 1; k++) {
-          const knob = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.07, 10), brassMat);
+        // 4-prong cast-iron cross grates (matching reference screenshot!)
+        for (let g = 0; g < 2; g++) {
+          const bar = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.74, 0.045, 0.055), castIronMat);
+          bar.position.y = 1.075;
+          bar.rotation.y = (g * Math.PI) / 2 + Math.PI / 4;
+          station.add(bar);
+        }
+
+        // 4 chunky brass/silver control knobs along top control panel
+        for (let k = 0; k < 4; k++) {
+          const kx = -0.45 + k * 0.3;
+          const knob = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.062, 0.07, 12), brassMat);
           knob.rotation.x = Math.PI / 2;
-          knob.position.set(k * 0.28, 0.72, TILE * 0.5);
+          knob.position.set(kx, 0.76, TILE * 0.5);
           station.add(knob);
         }
       } else if (t.type === TILE_TYPE.SINK) {
-        const body = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.9, TILE * 0.96), baseMat);
-        body.position.y = 0.45;
-        body.castShadow = true;
-        station.add(body);
+        addDetailedCabinet(station, false);
 
-        const top = new THREE.Mesh(new THREE.BoxGeometry(TILE * 1.0, 0.14, TILE * 1.0), steelMat);
-        top.position.y = 0.97;
-        top.receiveShadow = true;
-        station.add(top);
+        // 4 stainless steel rim bars forming a TRUE recessed 3D sink basin!
+        const rimH = 0.16;
+        const rimW = 0.17;
+        const rimY = 0.96;
+        const rimN = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.99, rimH, rimW), steelMat);
+        rimN.position.set(0, rimY, -TILE * 0.5 + rimW * 0.5);
+        const rimS = rimN.clone();
+        rimS.position.z = TILE * 0.5 - rimW * 0.5;
+        const rimWMesh = new THREE.Mesh(new THREE.BoxGeometry(rimW, rimH, TILE * 0.99 - rimW * 2), steelMat);
+        rimWMesh.position.set(-TILE * 0.5 + rimW * 0.5, rimY, 0);
+        const rimEMesh = rimWMesh.clone();
+        rimEMesh.position.x = TILE * 0.5 - rimW * 0.5;
+        [rimN, rimS, rimWMesh, rimEMesh].forEach((m) => {
+          m.castShadow = true;
+          m.receiveShadow = true;
+          station.add(m);
+        });
 
-        // Soapy animated water basin
+        // Inner recessed steel walls
+        const innerWell = new THREE.Mesh(
+          new THREE.BoxGeometry(TILE * 0.72, 0.16, TILE * 0.72),
+          new THREE.MeshStandardMaterial({ color: '#6b7d8e', metalness: 0.78, roughness: 0.3 })
+        );
+        innerWell.position.y = 0.82;
+        station.add(innerWell);
+
+        // Animated concentric rippling water shader (matching reference screenshot!)
         const waterMat = new THREE.ShaderMaterial({
           uniforms: { uTime: { value: 0 } },
-          vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
+          vertexShader:
+            'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
           fragmentShader: `
             varying vec2 vUv;
             uniform float uTime;
             void main() {
-              float w = sin(vUv.x * 18.0 + uTime * 3.0) * 0.5 + cos(vUv.y * 18.0 - uTime * 2.4) * 0.5;
-              vec3 deep = vec3(0.14, 0.58, 0.85);
-              vec3 foam = vec3(0.82, 0.96, 1.0);
-              vec3 col = mix(deep, foam, smoothstep(0.2, 0.9, w * 0.6 + 0.35));
+              vec2 c = vUv - vec2(0.5, 0.55);
+              float dist = length(c);
+              float ripple = sin(dist * 34.0 - uTime * 5.2) * 0.5 + 0.5;
+              float ring = smoothstep(0.55, 0.95, ripple) * exp(-dist * 2.2);
+              float splash = smoothstep(0.14, 0.0, dist);
+              vec3 deep = vec3(0.24, 0.62, 0.82);
+              vec3 light = vec3(0.68, 0.89, 0.98);
+              vec3 foam = vec3(0.95, 0.99, 1.0);
+              vec3 col = mix(deep, light, 0.45 + 0.35 * (1.0 - dist));
+              col = mix(col, foam, clamp(ring * 0.65 + splash * 0.85, 0.0, 1.0));
               gl_FragColor = vec4(col, 1.0);
             }
           `,
         });
-        const water = new THREE.Mesh(new THREE.PlaneGeometry(TILE * 0.74, TILE * 0.74), waterMat);
+        const water = new THREE.Mesh(new THREE.PlaneGeometry(TILE * 0.72, TILE * 0.72), waterMat);
         water.rotation.x = -Math.PI / 2;
-        water.position.y = 1.05;
+        water.position.y = 0.915;
         station.add(water);
         waterMeshes.push(waterMat);
 
-        // Chrome faucet
-        const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 0.52, 10), steelMat);
-        neck.position.set(0, 1.28, -0.46);
-        const spout = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.36, 10), steelMat);
-        spout.rotation.x = Math.PI / 2;
-        spout.position.set(0, 1.5, -0.32);
-        station.add(neck, spout);
+        // Curved gooseneck chrome faucet + translucent pouring water stream!
+        const basePlate = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.11, 0.06, 12), chromeMat);
+        basePlate.position.set(0, 1.06, -0.58);
+        const riser = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.048, 0.38, 12), chromeMat);
+        riser.position.set(0, 1.26, -0.58);
+        const arch = new THREE.Mesh(new THREE.TorusGeometry(0.19, 0.04, 10, 18, Math.PI), chromeMat);
+        arch.rotation.y = Math.PI / 2;
+        arch.position.set(0, 1.44, -0.39);
+        const stream = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.038, 0.56, 10), waterStreamMat);
+        stream.position.set(0, 1.18, -0.2);
+        station.add(basePlate, riser, arch, stream);
       } else if (t.type === TILE_TYPE.SERVING) {
         const body = new THREE.Mesh(
           new THREE.BoxGeometry(TILE * 0.96, 0.9, TILE * 0.96),

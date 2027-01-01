@@ -2,6 +2,12 @@
 import './ui/styles.css';
 import * as THREE from 'three';
 import { LEVEL_DEFS, LEVEL_MAP, TILE_TYPE, parseLevelGrid } from '../shared/levels.js';
+import {
+  DASH_COOLDOWN,
+  DASH_DURATION,
+  findTargetTileIndex,
+  stepChefMotion,
+} from '../shared/kitchenSim.js';
 import { INGREDIENTS } from '../shared/recipes.js';
 import { KitchenPipeline } from './render/pipeline.js';
 import { makeStudioEnv } from './render/textures.js';
@@ -84,7 +90,9 @@ if (!CHEF_IDS.includes(chosenChefStyle)) chosenChefStyle = CHEF_IDS[0];
 let parsedGrid = null;
 let diorama = null;
 const chefMeshes = new Map();
-const chefDisplay = new Map(); // smooth 60fps interpolation for online snapshots
+const chefDisplay = new Map(); // smooth 60fps interpolation & dead-reckoning for remote chefs
+let predictedLocalChef = null; // 60fps Client-Side Prediction state for online Guest
+let lastPoseAt = 0;
 const floorItemMeshes = new Map();
 const projectileMeshes = new Map();
 let latestSnapshot = null;
@@ -102,6 +110,7 @@ function loadStageScene(levelId) {
   for (const m of chefMeshes.values()) scene.remove(m.root);
   chefMeshes.clear();
   chefDisplay.clear();
+  predictedLocalChef = null;
   for (const m of floorItemMeshes.values()) scene.remove(m.mesh);
   floorItemMeshes.clear();
   for (const m of projectileMeshes.values()) scene.remove(m.mesh);
@@ -191,11 +200,52 @@ function handleEvents(events) {
   }
 }
 
+function reconcileLocalChef(authChef) {
+  if (!authChef) return;
+  if (!predictedLocalChef || predictedLocalChef.id !== authChef.id) {
+    predictedLocalChef = {
+      id: authChef.id,
+      x: authChef.x,
+      z: authChef.z,
+      vx: authChef.vx || 0,
+      vz: authChef.vz || 0,
+      rot: authChef.rot || 0,
+      speed: authChef.speed || 0,
+      dashTimer: authChef.dashTimer || 0,
+      dashCooldown: authChef.dashCooldown || 0,
+      dashDirX: Math.sin(authChef.rot || 0),
+      dashDirZ: Math.cos(authChef.rot || 0),
+      input: { moveX: 0, moveZ: 0, workHold: false },
+    };
+    return;
+  }
+
+  const err = Math.hypot(authChef.x - predictedLocalChef.x, authChef.z - predictedLocalChef.z);
+  if (err > 1.8) {
+    // Large desync (e.g. respawn/teleport): snap cleanly
+    predictedLocalChef.x = authChef.x;
+    predictedLocalChef.z = authChef.z;
+    predictedLocalChef.vx = authChef.vx || 0;
+    predictedLocalChef.vz = authChef.vz || 0;
+  } else if (err >= 0.08) {
+    // Moderate drift: smooth soft correction with zero jarring snap
+    const factor = err > 0.65 ? 0.34 : 0.18;
+    predictedLocalChef.x += (authChef.x - predictedLocalChef.x) * factor;
+    predictedLocalChef.z += (authChef.z - predictedLocalChef.z) * factor;
+  }
+}
+
 const net = createClientNet({
   onRoomUpdate(room, pid) {
     if (room.levelId !== currentLevelId) loadStageScene(room.levelId);
     screenState = 'lobby';
-    hud.setScreen('lobby', { room, playerId: pid, mode: 'online', transport: net.getTransportLabel() });
+    hud.setScreen('lobby', {
+      room,
+      playerId: pid,
+      mode: 'online',
+      transport: net.getTransportLabel(),
+      pingMs: net.getPingMs(),
+    });
   },
   onGameStart(room, snapshot, pid, mode) {
     audio.unlock();
@@ -204,14 +254,32 @@ const net = createClientNet({
     loadStageScene(room.levelId);
     clearPreviewChefs();
     latestSnapshot = snapshot;
+    lastPoseAt = performance.now();
+    predictedLocalChef = null;
+    if (mode === 'online' && net.isGuestOnline()) {
+      const me = snapshot.chefs.find((c) => c.id === pid);
+      if (me) reconcileLocalChef(me);
+    }
     screenState = 'play';
-    hud.setScreen('play', { room, playerId: pid, mode, transport: net.getTransportLabel() });
+    hud.setScreen('play', {
+      room,
+      playerId: pid,
+      mode,
+      transport: net.getTransportLabel(),
+      pingMs: net.getPingMs(),
+    });
   },
   onReturnLobby(room, pid) {
     audio.stopMusic();
     screenState = 'lobby';
     loadStageScene(room.levelId);
-    hud.setScreen('lobby', { room, playerId: pid, mode: 'online', transport: net.getTransportLabel() });
+    hud.setScreen('lobby', {
+      room,
+      playerId: pid,
+      mode: 'online',
+      transport: net.getTransportLabel(),
+      pingMs: net.getPingMs(),
+    });
   },
   onReturnMenu() {
     audio.stopMusic();
@@ -219,12 +287,34 @@ const net = createClientNet({
     loadStageScene(currentLevelId);
     hud.setScreen('menu');
   },
+  onPose(pose) {
+    if (!latestSnapshot || !pose?.chefs) return;
+    lastPoseAt = performance.now();
+    const myId = net.getPlayerId();
+    for (const pc of pose.chefs) {
+      const target = latestSnapshot.chefs.find((c) => c.id === pc.id);
+      if (!target) continue;
+      Object.assign(target, pc);
+      if (pc.id === myId && net.isGuestOnline()) {
+        reconcileLocalChef(pc);
+      }
+    }
+  },
   onSnapshot(snap) {
     latestSnapshot = snap;
+    lastPoseAt = performance.now();
+    const myId = net.getPlayerId();
+    if (net.isGuestOnline()) {
+      const me = snap.chefs.find((c) => c.id === myId);
+      if (me) reconcileLocalChef(me);
+    }
     if (snap.gameOver && screenState !== 'gameover') {
       screenState = 'gameover';
       hud.renderGameOver(snap);
     }
+  },
+  onTransportChange(label, ping) {
+    hud.updateTransport?.(label, ping);
   },
   onEvents: handleEvents,
   onError(msg) {
@@ -240,10 +330,10 @@ const hud = createHud(uiRoot, {
     chosenChefStyle = chefStyleId;
     if (screenState === 'menu') loadStageScene(currentLevelId);
   },
-  async onCreateRoom(name, levelId) {
+  async onCreateRoom(name, levelId, isTutorial = false) {
     audio.unlock();
     try {
-      await net.createRoom(name, levelId, chosenChefStyle);
+      await net.createRoom(name, levelId, chosenChefStyle, isTutorial);
     } catch (e) {
       hud.setError(e.message);
     }
@@ -259,14 +349,17 @@ const hud = createHud(uiRoot, {
   onSelectLevel(levelId) {
     net.selectLevel(levelId);
   },
+  onToggleTutorial(flag) {
+    net.setTutorial(flag);
+  },
   onStartOnline() {
     net.startOnlineGame();
   },
-  onStartSolo(levelId, name) {
-    net.startSolo(levelId, name, chosenChefStyle);
+  onStartSolo(levelId, name, isTutorial = false) {
+    net.startSolo(levelId, name, chosenChefStyle, isTutorial);
   },
-  onRestart(levelId) {
-    net.restartGame(levelId);
+  onRestart(levelId, isTutorial) {
+    net.restartGame(levelId, isTutorial);
   },
   onReturnLobby() {
     net.returnLobby();
@@ -291,6 +384,14 @@ const controls = createControls({
   onAction(action) {
     if (screenState === 'play') {
       audio.unlock();
+      // Instant local dash prediction for Guest!
+      if (action === 'dash' && net.isGuestOnline() && predictedLocalChef && predictedLocalChef.dashCooldown <= 0) {
+        predictedLocalChef.dashTimer = DASH_DURATION;
+        predictedLocalChef.dashCooldown = DASH_COOLDOWN;
+        predictedLocalChef.dashDirX = Math.sin(predictedLocalChef.rot);
+        predictedLocalChef.dashDirZ = Math.cos(predictedLocalChef.rot);
+        fx.burstDash(predictedLocalChef.x, predictedLocalChef.z);
+      }
       net.sendAction(action);
     }
   },
@@ -413,6 +514,10 @@ function animate(now) {
     net.sendInput(input, now);
     if (net.getMode() === 'solo') {
       net.stepSolo(dt);
+    } else if (net.isGuestOnline() && predictedLocalChef && parsedGrid) {
+      // 60 FPS Client-Side Prediction using the exact shared kitchen physics & collision!
+      predictedLocalChef.input = input;
+      stepChefMotion(predictedLocalChef, dt, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows);
     }
   }
 
@@ -435,15 +540,25 @@ function animate(now) {
   let panicAmt = 0;
   if (latestSnapshot && (screenState === 'play' || screenState === 'gameover')) {
     const myId = net.getPlayerId();
+    const isGuest = net.isGuestOnline();
     const myChef = latestSnapshot.chefs.find((c) => c.id === myId);
-    const targetIdx = myChef ? myChef.targetTileIndex : -1;
+    const targetIdx =
+      isGuest && predictedLocalChef && parsedGrid
+        ? findTargetTileIndex(predictedLocalChef, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows)
+        : myChef
+          ? myChef.targetTileIndex
+          : -1;
 
     diorama.syncSnapshot(latestSnapshot, screenState === 'play' ? targetIdx : -1, elapsed);
     syncDynamicItems(latestSnapshot);
 
-    // Sync chef meshes with synced chefStyle & silky 60fps interpolation for online snapshots
+    // Sync chef meshes: Client-Side Prediction for local Guest + Velocity Extrapolation (Dead Reckoning) for remotes
     const liveIds = new Set();
-    const interpBlend = net.getMode() === 'online' ? 1 - Math.exp(-dt * 18) : 1;
+    const isOnline = net.getMode() === 'online';
+    const extDt = isOnline ? Math.min(0.12, Math.max(0, (now - lastPoseAt) / 1000)) : 0;
+    const interpBlend = isOnline ? 1 - Math.exp(-dt * 20) : 1;
+
+    const displayChefs = [];
     latestSnapshot.chefs.forEach((c, idx) => {
       liveIds.add(c.id);
       let cm = chefMeshes.get(c.id);
@@ -456,21 +571,43 @@ function animate(now) {
         chefMeshes.set(c.id, cm);
       }
 
-      let disp = chefDisplay.get(c.id);
-      if (!disp || Math.hypot(c.x - disp.x, c.z - disp.z) > 4.0) {
-        disp = { x: c.x, z: c.z, rot: c.rot };
-        chefDisplay.set(c.id, disp);
+      let renderX = c.x;
+      let renderZ = c.z;
+      let renderRot = c.rot;
+      let renderSpeed = c.speed;
+      let renderDash = c.dashTimer;
+
+      if (isGuest && c.id === myId && predictedLocalChef) {
+        renderX = predictedLocalChef.x;
+        renderZ = predictedLocalChef.z;
+        renderRot = predictedLocalChef.rot;
+        renderSpeed = predictedLocalChef.speed;
+        renderDash = Math.max(c.dashTimer, predictedLocalChef.dashTimer);
       } else {
-        disp.x += (c.x - disp.x) * interpBlend;
-        disp.z += (c.z - disp.z) * interpBlend;
-        let diff = c.rot - disp.rot;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        disp.rot += diff * interpBlend;
+        // Dead reckoning / velocity extrapolation for remote players (clamped max 120ms)
+        const targetX = c.x + (c.vx || 0) * extDt;
+        const targetZ = c.z + (c.vz || 0) * extDt;
+        let disp = chefDisplay.get(c.id);
+        if (!disp || Math.hypot(targetX - disp.x, targetZ - disp.z) > 4.0) {
+          disp = { x: targetX, z: targetZ, rot: c.rot };
+          chefDisplay.set(c.id, disp);
+        } else {
+          disp.x += (targetX - disp.x) * interpBlend;
+          disp.z += (targetZ - disp.z) * interpBlend;
+          let diff = c.rot - disp.rot;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          disp.rot += diff * interpBlend;
+        }
+        renderX = disp.x;
+        renderZ = disp.z;
+        renderRot = disp.rot;
       }
 
-      cm.update({ ...c, x: disp.x, z: disp.z, rot: disp.rot }, dt, c.id === myId, elapsed, diorama.steelTex);
-      if (c.spraying) fx.burstFoam(disp.x, disp.z, disp.rot);
+      const renderChef = { ...c, x: renderX, z: renderZ, rot: renderRot, speed: renderSpeed, dashTimer: renderDash };
+      displayChefs.push(renderChef);
+      cm.update(renderChef, dt, c.id === myId, elapsed, diorama.steelTex);
+      if (c.spraying) fx.burstFoam(renderX, renderZ, renderRot);
     });
     for (const [id, cm] of chefMeshes.entries()) {
       if (!liveIds.has(id)) {
@@ -502,13 +639,13 @@ function animate(now) {
       }
     }
 
-    panicAmt = screenState === 'play' && latestSnapshot.timeLeft <= 30 ? 1.0 : 0.0;
+    panicAmt = screenState === 'play' && !latestSnapshot.isTutorial && latestSnapshot.timeLeft <= 30 ? 1.0 : 0.0;
     audio.setPanic(panicAmt > 0.5);
 
     const customerBubbles = customerQueue.sync(latestSnapshot.orders, dt, elapsed);
 
     if (screenState === 'play') {
-      hud.updatePlayHud(latestSnapshot, parsedGrid.tiles, projectToScreen, customerBubbles);
+      hud.updatePlayHud({ ...latestSnapshot, chefs: displayChefs }, parsedGrid.tiles, projectToScreen, customerBubbles);
     }
   } else if (diorama) {
     diorama.syncSnapshot(null, -1, elapsed);

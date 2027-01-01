@@ -109,35 +109,41 @@ export function makeFloorTileTextures(hexA = '#f5e8d3', hexB = '#d97b54', seed =
       a.fillRect(x + R() * (half - s), y + R() * (half - s), s, s);
     }
 
-    // Glossy ceramic with soft center bevel
-    const g = a.createRadialGradient(x + half * 0.5, y + half * 0.5, half * 0.1, x + half * 0.5, y + half * 0.5, half * 0.72);
-    g.addColorStop(0, 'rgba(255,255,255,0.08)');
-    g.addColorStop(1, 'rgba(30,18,12,0.09)');
+    // Glossy ceramic with soft inner bevel highlight matching crisp stylized diorama tiles
+    const g = a.createLinearGradient(x, y, x + half, y + half);
+    g.addColorStop(0, 'rgba(255,255,255,0.16)');
+    g.addColorStop(0.5, 'rgba(255,255,255,0.0)');
+    g.addColorStop(1, 'rgba(65,30,15,0.12)');
     a.fillStyle = g;
     a.fillRect(x, y, half, half);
 
-    // Bump height
-    b.fillStyle = '#cfcfcf';
-    b.fillRect(x + 8, y + 8, half - 16, half - 16);
+    // Subtle crisp bevel rim
+    a.strokeStyle = 'rgba(255,255,255,0.22)';
+    a.lineWidth = 3;
+    a.strokeRect(x + 3, y + 3, half - 6, half - 6);
 
-    // Roughness (ceramic is fairly smooth)
-    const rv = Math.round(78 + R() * 28);
+    // Bump height
+    b.fillStyle = '#dadada';
+    b.fillRect(x + 6, y + 6, half - 12, half - 12);
+
+    // Roughness (ceramic is fairly smooth with warm sheen)
+    const rv = Math.round(70 + R() * 22);
     r.fillStyle = `rgb(${rv},${rv},${rv})`;
-    r.fillRect(x + 6, y + 6, half - 12, half - 12);
+    r.fillRect(x + 5, y + 5, half - 10, half - 10);
   };
 
-  // Grout base
-  a.fillStyle = '#8b7b6b';
+  // Warm ceramic grout base
+  a.fillStyle = '#b48a6b';
   a.fillRect(0, 0, S, S);
-  b.fillStyle = '#252525';
+  b.fillStyle = '#202020';
   b.fillRect(0, 0, S, S);
-  r.fillStyle = '#f0f0f0';
+  r.fillStyle = '#f2f2f2';
   r.fillRect(0, 0, S, S);
 
-  drawTile(5, 5, hexA);
-  drawTile(half + 5, 5, hexB);
-  drawTile(5, half + 5, hexB);
-  drawTile(half + 5, half + 5, hexA);
+  drawTile(4, 4, hexA);
+  drawTile(half + 4, 4, hexB);
+  drawTile(4, half + 4, hexB);
+  drawTile(half + 4, half + 4, hexA);
 
   return {
     map: toTex(ac, true),

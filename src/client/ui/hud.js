@@ -39,6 +39,7 @@ export function createHud(root, actions) {
   let myPlayerId = null;
   let gameMode = 'solo';
   let transportLabel = 'Solo';
+  let livePingMs = null;
   let busyConnect = false;
 
   const popups = []; // { x, y, z, text, color, born }
@@ -110,11 +111,28 @@ export function createHud(root, actions) {
     if (extra.playerId !== undefined) myPlayerId = extra.playerId;
     if (extra.mode !== undefined) gameMode = extra.mode;
     if (extra.transport !== undefined) transportLabel = extra.transport;
+    if (extra.pingMs !== undefined) livePingMs = extra.pingMs;
     if (extra.error !== undefined) errorMsg = extra.error;
     else if (nextScreen !== 'menu') errorMsg = '';
     worldLayer.innerHTML = '';
     hudRefs = null;
     render();
+  }
+
+  function formatConnBadge() {
+    const pingPart = livePingMs != null ? ` • ${livePingMs}ms` : '';
+    return `${transportLabel}${pingPart}`;
+  }
+
+  function updateTransport(label, ping) {
+    transportLabel = label || transportLabel;
+    livePingMs = ping ?? livePingMs;
+    const lobbyPill = screenLayer.querySelector('#lobby-transport-pill');
+    if (lobbyPill) lobbyPill.textContent = `🌐 Online Multiplayer • ${formatConnBadge()}`;
+    const roomChip = screenLayer.querySelector('#btn-room-chip');
+    if (roomChip && gameMode === 'online' && roomData) {
+      roomChip.textContent = `Room: ${roomData.code} • ${formatConnBadge()}`;
+    }
   }
 
   function renderStageCards(canChange) {
@@ -182,6 +200,7 @@ export function createHud(root, actions) {
           <div class="action-row">
             <button id="btn-create" class="btn btn-primary" ${busyConnect ? 'disabled' : ''}>${busyConnect ? '⏳ Menghubungkan...' : '🌐 Buat Room Online'}</button>
             <button id="btn-solo" class="btn btn-gold" ${busyConnect ? 'disabled' : ''}>🍳 Main Solo (2 Chef)</button>
+            <button id="btn-tutorial" class="btn btn-mint" ${busyConnect ? 'disabled' : ''}>🎓 Tutorial Level Ini</button>
           </div>
         </div>
       </div>
@@ -237,7 +256,12 @@ export function createHud(root, actions) {
 
     screenLayer.querySelector('#btn-solo').addEventListener('click', () => {
       saveName(nameInp.value);
-      actions.onStartSolo?.(selectedLevel, playerName);
+      actions.onStartSolo?.(selectedLevel, playerName, false);
+    });
+
+    screenLayer.querySelector('#btn-tutorial').addEventListener('click', () => {
+      saveName(nameInp.value);
+      actions.onStartSolo?.(selectedLevel, playerName, true);
     });
   }
 
@@ -272,7 +296,7 @@ export function createHud(root, actions) {
       <div class="overlay-backdrop">
         <div class="glass-card menu-card">
           <div class="brand-row" style="margin-bottom:14px;">
-            <div class="brand-pill">🌐 Online Multiplayer • ${esc(transportLabel)}</div>
+            <div id="lobby-transport-pill" class="brand-pill">🌐 Online Multiplayer • ${esc(formatConnBadge())}</div>
             <h2 class="brand-title" style="font-size:36px;">Siapkan Tim Dapur!</h2>
           </div>
 
@@ -289,6 +313,7 @@ export function createHud(root, actions) {
           <div class="stage-grid">${renderStageCards(isHost)}</div>
 
           <div class="action-row">
+            ${isHost ? `<button id="btn-toggle-tut" class="btn ${roomData.isTutorial ? 'btn-mint' : 'btn-ghost'}">${roomData.isTutorial ? '🎓 Mode: Tutorial (1x Tiap Menu)' : '🔥 Mode: Normal (3 Menit)'}</button>` : `<div class="btn btn-ghost" style="cursor:default;">${roomData.isTutorial ? '🎓 Mode Tutorial' : '🔥 Mode Normal'}</div>`}
             ${isHost ? `<button id="btn-start-match" class="btn btn-primary">🔥 Mulai Masak Sekarang!</button>` : `<div class="btn btn-ghost" style="cursor:default;">⏳ Menunggu Host memulai...</div>`}
             <button id="btn-leave" class="btn btn-ghost">← Keluar</button>
           </div>
@@ -308,6 +333,9 @@ export function createHud(root, actions) {
           actions.onSelectLevel?.(btn.dataset.level);
         });
       });
+      screenLayer.querySelector('#btn-toggle-tut')?.addEventListener('click', () => {
+        actions.onToggleTutorial?.(!roomData.isTutorial);
+      });
       screenLayer.querySelector('#btn-start-match')?.addEventListener('click', () => {
         actions.onStartOnline?.();
       });
@@ -320,9 +348,14 @@ export function createHud(root, actions) {
 
   function renderPlayHud() {
     const codeLabel =
-      gameMode === 'online' && roomData ? `Room: ${roomData.code} • ${transportLabel}` : 'SOLO • Tab Ganti Chef';
+      gameMode === 'online' && roomData
+        ? `Room: ${roomData.code} • ${formatConnBadge()}`
+        : roomData?.isTutorial
+          ? '🎓 TUTORIAL • Tab Ganti Chef'
+          : 'SOLO • Tab Ganti Chef';
     screenLayer.innerHTML = `
       <div id="hud-orders" class="hud-orders"></div>
+      <div id="hud-tutorial" class="tutorial-banner" style="display:none;"></div>
       <div class="hud-toolbar">
         <button id="btn-room-chip" class="room-chip">${esc(codeLabel)}</button>
         <button id="btn-mute" class="btn btn-ghost btn-icon">${actions.isMuted?.() ? '🔇' : '🔊'}</button>
@@ -353,6 +386,7 @@ export function createHud(root, actions) {
 
     hudRefs = {
       ordersEl: screenLayer.querySelector('#hud-orders'),
+      tutorialEl: screenLayer.querySelector('#hud-tutorial'),
       scoreVal: screenLayer.querySelector('#hud-score-val'),
       comboEl: screenLayer.querySelector('#hud-combo'),
       timerEl: screenLayer.querySelector('#hud-timer'),
@@ -360,6 +394,7 @@ export function createHud(root, actions) {
       timerText: screenLayer.querySelector('#timer-text'),
       muteBtn: screenLayer.querySelector('#btn-mute'),
       lastOrderSig: '',
+      lastTutText: '',
     };
 
     screenLayer.querySelector('#btn-room-chip').addEventListener('click', () => {
@@ -384,7 +419,8 @@ export function createHud(root, actions) {
 
   function renderGameOver(snap) {
     const lvl = LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0];
-    const stars = snap.stars || 0;
+    const isTut = Boolean(snap.isTutorial);
+    const stars = isTut ? 3 : snap.stars || 0;
     const starHtml = [0, 1, 2]
       .map(
         (i) =>
@@ -396,12 +432,12 @@ export function createHud(root, actions) {
     screenLayer.innerHTML = `
       <div class="overlay-backdrop">
         <div class="glass-card result-card">
-          <div class="brand-pill">${esc(lvl.name)}</div>
-          <h2 class="brand-title" style="font-size:38px;">Shift Selesai!</h2>
+          <div class="brand-pill">${isTut ? '🎓 Tutorial Selesai • ' : ''}${esc(lvl.name)}</div>
+          <h2 class="brand-title" style="font-size:38px;">${isTut ? 'Siap Memasak!' : 'Shift Selesai!'}</h2>
           <div class="stars-row">${starHtml}</div>
           <div class="score-val" style="font-size:52px;">${snap.score}</div>
           <div style="font-size:12px;color:var(--text-muted);margin-top:4px;">
-            Target Bintang: ${lvl.starThresholds.join(' / ')}
+            ${isTut ? 'Semua resep di level ini berhasil kamu selesaikan!' : `Target Bintang: ${lvl.starThresholds.join(' / ')}`}
           </div>
           <div class="stats-grid">
             <div class="stat-box">
@@ -422,15 +458,19 @@ export function createHud(root, actions) {
             </div>
           </div>
           <div class="action-row">
-            ${isHost ? `<button id="btn-replay" class="btn btn-primary">🔁 Main Lagi</button>` : ''}
+            ${isHost && isTut ? `<button id="btn-play-normal" class="btn btn-primary">🔥 Main Mode Normal!</button>` : ''}
+            ${isHost ? `<button id="btn-replay" class="btn ${isTut ? 'btn-gold' : 'btn-primary'}">🔁 ${isTut ? 'Ulang Tutorial' : 'Main Lagi'}</button>` : ''}
             <button id="btn-back" class="btn btn-ghost">← ${gameMode === 'online' ? 'Lobby' : 'Menu'}</button>
           </div>
         </div>
       </div>
     `;
 
+    screenLayer.querySelector('#btn-play-normal')?.addEventListener('click', () => {
+      actions.onRestart?.(snap.levelId, false);
+    });
     screenLayer.querySelector('#btn-replay')?.addEventListener('click', () => {
-      actions.onRestart?.(snap.levelId);
+      actions.onRestart?.(snap.levelId, isTut);
     });
     screenLayer.querySelector('#btn-back').addEventListener('click', () => {
       actions.onReturnLobby?.();
@@ -456,17 +496,37 @@ export function createHud(root, actions) {
       hudRefs.comboEl.style.display = 'none';
     }
 
-    // Timer circle
-    const secs = Math.ceil(snap.timeLeft);
-    const mins = Math.floor(secs / 60);
-    const rem = secs % 60;
-    hudRefs.timerText.textContent = `${mins}:${String(rem).padStart(2, '0')}`;
-    const totalDur = (LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0]).duration;
-    const ratio = Math.max(0, Math.min(1, snap.timeLeft / totalDur));
-    hudRefs.timerRing.setAttribute('stroke-dashoffset', String(264 * (1 - ratio)));
-    const ringCol = snap.timeLeft <= 30 ? '#ef4444' : snap.timeLeft <= 60 ? '#fbbf24' : '#34d399';
-    hudRefs.timerRing.setAttribute('stroke', ringCol);
-    hudRefs.timerEl.classList.toggle('panic', snap.timeLeft <= 30);
+    // Timer circle (or Tutorial progress indicator!)
+    if (snap.isTutorial && snap.tutorialGuide) {
+      const g = snap.tutorialGuide;
+      const prog = g.totalCount > 0 ? g.doneCount / g.totalCount : 1;
+      hudRefs.timerText.textContent = `${g.doneCount}/${g.totalCount}`;
+      hudRefs.timerRing.setAttribute('stroke-dashoffset', String(264 * (1 - prog)));
+      hudRefs.timerRing.setAttribute('stroke', '#38bdf8');
+      hudRefs.timerEl.classList.remove('panic');
+
+      const tutSig = `${g.doneCount}|${g.recipeName}|${g.stepText}`;
+      if (tutSig !== hudRefs.lastTutText) {
+        hudRefs.lastTutText = tutSig;
+        hudRefs.tutorialEl.style.display = 'flex';
+        hudRefs.tutorialEl.innerHTML = `
+          <div class="tut-head">🎓 TUTORIAL (${g.doneCount + 1}/${g.totalCount}) • <span>${esc(g.recipeName)}</span></div>
+          <div class="tut-body">${esc(g.stepText)}</div>
+        `;
+      }
+    } else {
+      hudRefs.tutorialEl.style.display = 'none';
+      const secs = Math.ceil(snap.timeLeft);
+      const mins = Math.floor(secs / 60);
+      const rem = secs % 60;
+      hudRefs.timerText.textContent = `${mins}:${String(rem).padStart(2, '0')}`;
+      const totalDur = (LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0]).duration;
+      const ratio = Math.max(0, Math.min(1, snap.timeLeft / totalDur));
+      hudRefs.timerRing.setAttribute('stroke-dashoffset', String(264 * (1 - ratio)));
+      const ringCol = snap.timeLeft <= 30 ? '#ef4444' : snap.timeLeft <= 60 ? '#fbbf24' : '#34d399';
+      hudRefs.timerRing.setAttribute('stroke', ringCol);
+      hudRefs.timerEl.classList.toggle('panic', snap.timeLeft <= 30);
+    }
 
     // Order tickets with cartoon customer avatars & mood expressions
     const sig = snap.orders.map((o) => o.id).join(',');
@@ -605,6 +665,7 @@ export function createHud(root, actions) {
     showToast,
     addPopup,
     showCustomerBurst,
+    updateTransport,
     updatePlayHud,
     renderGameOver: (snap) => {
       screen = 'gameover';

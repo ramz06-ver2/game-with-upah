@@ -1,12 +1,18 @@
 // Unified Hybrid Multiplayer Client:
 // 1. Local / Custom Authoritative WebSocket Server (dev / VITE_WS_URL)
-// 2. Managed Supabase Realtime WSS (works out-of-the-box on Vercel Production with zero extra server!)
-// 3. Solo Local Mode (2 switchable chefs)
+// 2. WebRTC P2P Star Topology (UDP-like 'fast' DataChannel for 26Hz poses + 'reliable' for actions/state)
+//    signaled via Supabase Realtime, with automatic safe fallback to Supabase Realtime WSS!
+// 3. Solo Local Mode (2 switchable chefs + Tutorial support)
 import { createClient } from '@supabase/supabase-js';
 import { createKitchenSim, CHEF_COLORS, DEFAULT_CHEF_STYLES } from '../../shared/kitchenSim.js';
 import { LEVEL_DEFS, LEVEL_MAP } from '../../shared/levels.js';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
+
 function randomRoomCode() {
   let out = '';
   for (let i = 0; i < 4; i++) out += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
@@ -27,12 +33,20 @@ export function createClientNet(callbacks) {
   // --- Direct WebSocket state
   let ws = null;
 
-  // --- Supabase Realtime state
+  // --- Supabase Realtime + WebRTC P2P state
   let supa = null;
   let rtChannel = null;
   let hostSim = null;
   let hostSimTimer = null;
+  let hostPoseTimer = null;
   let hostSnapTimer = null;
+
+  // Peer map: peerId -> { pc, fast, reliable, ready, fallbackTimer }
+  const peers = new Map();
+
+  // --- Ping / RTT measurement
+  let pingTimer = null;
+  let pingMs = null;
 
   // --- Smart input deduplication & throttle
   let lastSendAt = 0;
@@ -51,7 +65,7 @@ export function createClientNet(callbacks) {
     if (!cfg) return null;
     supa = createClient(cfg.url, cfg.key, {
       realtime: {
-        params: { eventsPerSecond: 35 },
+        params: { eventsPerSecond: 40 },
       },
     });
     return supa;
@@ -63,10 +77,232 @@ export function createClientNet(callbacks) {
     return h === 'localhost' || h === '127.0.0.1' || h.startsWith('192.168.') || h.startsWith('10.');
   }
 
+  function hasActiveP2P() {
+    for (const p of peers.values()) {
+      if (p.ready && p.fast?.readyState === 'open' && p.reliable?.readyState === 'open') return true;
+    }
+    return false;
+  }
+
+  function getTransportLabel() {
+    if (mode === 'online_ws') return 'Server WS';
+    if (mode === 'online_rt') return hasActiveP2P() ? 'WebRTC P2P' : 'Supabase WSS';
+    return 'Solo';
+  }
+
+  function notifyTransportChange() {
+    callbacks.onTransportChange?.(getTransportLabel(), pingMs);
+  }
+
+  // =========================================================================
+  // PING / RTT LOOP
+  // =========================================================================
+  function stopPingLoop() {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    pingMs = null;
+  }
+
+  function startPingLoop() {
+    stopPingLoop();
+    pingTimer = setInterval(() => {
+      const ts = performance.now();
+      if (mode === 'online_ws') {
+        sendWS({ type: 'ping', ts });
+      } else if (mode === 'online_rt' && room && room.hostId !== playerId) {
+        const hostPeer = peers.get(room.hostId);
+        if (hostPeer?.ready && hostPeer.reliable?.readyState === 'open') {
+          try {
+            hostPeer.reliable.send(JSON.stringify({ type: 'ping', ts }));
+            return;
+          } catch {
+            // fallback below
+          }
+        }
+        rtBroadcast('ping', { fromId: playerId, ts });
+      }
+    }, 2000);
+  }
+
+  // =========================================================================
+  // WEBRTC P2P MANAGEMENT (Host <-> each Guest, dual DataChannels)
+  // =========================================================================
+  function closePeer(peerId) {
+    const rec = peers.get(peerId);
+    if (!rec) return;
+    clearTimeout(rec.fallbackTimer);
+    try {
+      rec.fast?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      rec.reliable?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      rec.pc?.close();
+    } catch {
+      // ignore
+    }
+    peers.delete(peerId);
+    notifyTransportChange();
+  }
+
+  function closeAllPeers() {
+    for (const pid of [...peers.keys()]) closePeer(pid);
+  }
+
+  function handlePeerMessage(peerId, raw) {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (msg.type === 'ping') {
+      const rec = peers.get(peerId);
+      if (rec?.reliable?.readyState === 'open') {
+        try {
+          rec.reliable.send(JSON.stringify({ type: 'pong', ts: msg.ts }));
+        } catch {
+          // ignore
+        }
+      }
+    } else if (msg.type === 'pong') {
+      pingMs = Math.max(1, Math.round(performance.now() - msg.ts));
+      notifyTransportChange();
+    } else if (msg.type === 'pose') {
+      if (room?.hostId !== playerId) callbacks.onPose?.(msg.pose);
+    } else if (msg.type === 'snapshot') {
+      if (room?.hostId !== playerId) callbacks.onSnapshot?.(msg.snapshot);
+    } else if (msg.type === 'events') {
+      if (room?.hostId !== playerId) callbacks.onEvents?.(msg.events);
+    } else if (msg.type === 'guest_input') {
+      if (!hostSim || room?.hostId !== playerId) return;
+      if (msg.input) hostSim.setInput(peerId, msg.input);
+      if (msg.action) hostSim.triggerAction(peerId, msg.action);
+    }
+  }
+
+  function wireChannel(rec, peerId, ch, kind) {
+    ch.onopen = () => {
+      if (kind === 'fast') rec.fast = ch;
+      else rec.reliable = ch;
+      if (rec.fast?.readyState === 'open' && rec.reliable?.readyState === 'open') {
+        clearTimeout(rec.fallbackTimer);
+        rec.ready = true;
+        notifyTransportChange();
+      }
+    };
+    ch.onclose = () => {
+      rec.ready = false;
+      notifyTransportChange();
+    };
+    ch.onerror = () => {
+      rec.ready = false;
+      notifyTransportChange();
+    };
+    ch.onmessage = (ev) => handlePeerMessage(peerId, ev.data);
+  }
+
+  function createPeerConnection(peerId, isOfferer) {
+    if (typeof RTCPeerConnection === 'undefined') return null;
+    closePeer(peerId);
+
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    const rec = {
+      pc,
+      fast: null,
+      reliable: null,
+      ready: false,
+      fallbackTimer: setTimeout(() => {
+        if (!rec.ready) {
+          // Safe fallback: close failed P2P attempt; Supabase WSS continues seamlessly
+          closePeer(peerId);
+        }
+      }, 3800),
+    };
+    peers.set(peerId, rec);
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        rtBroadcast('rtc_ice', { fromId: playerId, targetId: peerId, candidate: ev.candidate.toJSON() });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
+        rec.ready = false;
+        notifyTransportChange();
+      }
+    };
+
+    if (isOfferer) {
+      const fast = pc.createDataChannel('fast', { ordered: false, maxRetransmits: 0 });
+      const reliable = pc.createDataChannel('reliable', { ordered: true });
+      rec.fast = fast;
+      rec.reliable = reliable;
+      wireChannel(rec, peerId, fast, 'fast');
+      wireChannel(rec, peerId, reliable, 'reliable');
+    } else {
+      pc.ondatachannel = (ev) => {
+        const ch = ev.channel;
+        if (ch.label === 'fast') wireChannel(rec, peerId, ch, 'fast');
+        else wireChannel(rec, peerId, ch, 'reliable');
+      };
+    }
+
+    return rec;
+  }
+
+  async function initiateWebRTCOffer(guestId) {
+    try {
+      const rec = createPeerConnection(guestId, true);
+      if (!rec) return;
+      const offer = await rec.pc.createOffer();
+      await rec.pc.setLocalDescription(offer);
+      rtBroadcast('rtc_offer', { fromId: playerId, targetId: guestId, sdp: offer });
+    } catch {
+      closePeer(guestId);
+    }
+  }
+
+  // Send packet from Host to all Guests: prefer P2P DataChannel per guest, fallback to WSS for non-P2P guests
+  function hostSendToGuests(eventName, payload, channelKind = 'reliable') {
+    if (!room) return;
+    const guests = room.players.filter((p) => p.id !== playerId);
+    if (guests.length === 0) return;
+
+    const encoded = JSON.stringify({ type: eventName, ...payload });
+    let needRelay = false;
+
+    for (const g of guests) {
+      const rec = peers.get(g.id);
+      const ch = channelKind === 'fast' ? rec?.fast : rec?.reliable;
+      if (rec?.ready && ch && ch.readyState === 'open') {
+        try {
+          ch.send(encoded);
+          continue;
+        } catch {
+          rec.ready = false;
+        }
+      }
+      needRelay = true;
+    }
+
+    if (needRelay) {
+      rtBroadcast(eventName, payload);
+    }
+  }
+
   // =========================================================================
   // TRANSPORT A: Direct Node.js WebSocket Server
   // =========================================================================
-  function connectDirectWS(timeoutMs = 1800) {
+  function connectDirectWS(timeoutMs = 1500) {
     if (ws && ws.readyState === WebSocket.OPEN) return Promise.resolve(ws);
     return new Promise((resolve, reject) => {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -104,6 +340,7 @@ export function createClientNet(callbacks) {
       sock.onclose = () => {
         if (ws === sock) {
           if (mode === 'online_ws') {
+            stopPingLoop();
             callbacks.onError?.('Terputus dari server WebSocket.');
           }
           ws = null;
@@ -119,10 +356,14 @@ export function createClientNet(callbacks) {
         }
         if (msg.type === 'welcome') {
           playerId = msg.playerId;
+        } else if (msg.type === 'pong') {
+          pingMs = Math.max(1, Math.round(performance.now() - msg.ts));
+          notifyTransportChange();
         } else if (msg.type === 'room_joined') {
           playerId = msg.playerId;
           room = msg.room;
           mode = 'online_ws';
+          startPingLoop();
           callbacks.onRoomUpdate?.(room, playerId);
         } else if (msg.type === 'room_state') {
           room = msg.room;
@@ -133,6 +374,8 @@ export function createClientNet(callbacks) {
         } else if (msg.type === 'returned_lobby') {
           room = msg.room;
           callbacks.onReturnLobby?.(room, playerId);
+        } else if (msg.type === 'pose') {
+          callbacks.onPose?.(msg.pose);
         } else if (msg.type === 'snapshot') {
           callbacks.onSnapshot?.(msg.snapshot);
         } else if (msg.type === 'events') {
@@ -151,12 +394,16 @@ export function createClientNet(callbacks) {
   }
 
   // =========================================================================
-  // TRANSPORT B: Supabase Realtime Managed WSS (Host-Authoritative)
+  // TRANSPORT B: Supabase Realtime Managed WSS + WebRTC Signaling
   // =========================================================================
   function stopHostLoop() {
     if (hostSimTimer) {
       clearInterval(hostSimTimer);
       hostSimTimer = null;
+    }
+    if (hostPoseTimer) {
+      clearInterval(hostPoseTimer);
+      hostPoseTimer = null;
     }
     if (hostSnapTimer) {
       clearInterval(hostSnapTimer);
@@ -166,6 +413,8 @@ export function createClientNet(callbacks) {
 
   async function cleanupRealtime() {
     stopHostLoop();
+    stopPingLoop();
+    closeAllPeers();
     hostSim = null;
     if (rtChannel && supa) {
       try {
@@ -194,7 +443,8 @@ export function createClientNet(callbacks) {
         name: p.name,
         color: p.color,
         chefStyle: p.chefStyle,
-      }))
+      })),
+      { tutorial: Boolean(room.isTutorial) }
     );
 
     const initialSnap = hostSim.getSnapshot();
@@ -212,22 +462,34 @@ export function createClientNet(callbacks) {
       const events = hostSim.drainEvents();
       if (events.length > 0) {
         callbacks.onEvents?.(events);
-        rtBroadcast('events', { events });
+        hostSendToGuests('events', { events }, 'reliable');
+        // Send fresh full kitchen state right away when any interaction/event occurs
+        const snap = hostSim.getSnapshot();
+        callbacks.onSnapshot?.(snap);
+        hostSendToGuests('snapshot', { snapshot: snap }, 'reliable');
+      } else {
+        callbacks.onSnapshot?.(hostSim.getSnapshot());
       }
-      const snap = hostSim.getSnapshot();
-      callbacks.onSnapshot?.(snap);
+
       if (hostSim.sim.gameOver) {
         room = { ...room, status: 'gameover' };
-        rtBroadcast('snapshot', { snapshot: snap });
+        const finalSnap = hostSim.getSnapshot();
+        hostSendToGuests('snapshot', { snapshot: finalSnap }, 'reliable');
         stopHostLoop();
       }
     }, 1000 / 60);
 
-    // 15 Hz snapshot broadcast keeps 4-player rooms well within Realtime rate limits while interpolation gives 60fps smoothness
+    // Lean 26 Hz pose packet (sent via WebRTC UDP-like 'fast' channel, or WSS fallback)
+    hostPoseTimer = setInterval(() => {
+      if (!hostSim) return;
+      hostSendToGuests('pose', { pose: hostSim.getPosePacket() }, 'fast');
+    }, 38);
+
+    // Periodic 4 Hz full state reconciliation (tiles, timers, orders, scores)
     hostSnapTimer = setInterval(() => {
       if (!hostSim) return;
-      rtBroadcast('snapshot', { snapshot: hostSim.getSnapshot() });
-    }, 66);
+      hostSendToGuests('snapshot', { snapshot: hostSim.getSnapshot() }, 'reliable');
+    }, 250);
   }
 
   async function subscribeRealtimeChannel(code, isHost, me) {
@@ -286,6 +548,57 @@ export function createClientNet(callbacks) {
         }
         rtBroadcast('room_state', { room, joinedId: req.id });
         callbacks.onRoomUpdate?.(room, playerId);
+        // Immediately establish direct WebRTC P2P DataChannel to this Guest!
+        initiateWebRTCOffer(req.id);
+      });
+
+      ch.on('broadcast', { event: 'rtc_offer' }, async ({ payload }) => {
+        if (!payload || payload.targetId !== playerId || !payload.sdp) return;
+        try {
+          const rec = createPeerConnection(payload.fromId, false);
+          if (!rec) return;
+          await rec.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+          const answer = await rec.pc.createAnswer();
+          await rec.pc.setLocalDescription(answer);
+          rtBroadcast('rtc_answer', { fromId: playerId, targetId: payload.fromId, sdp: answer });
+        } catch {
+          closePeer(payload.fromId);
+        }
+      });
+
+      ch.on('broadcast', { event: 'rtc_answer' }, async ({ payload }) => {
+        if (!payload || payload.targetId !== playerId || !payload.sdp) return;
+        const rec = peers.get(payload.fromId);
+        if (!rec) return;
+        try {
+          await rec.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        } catch {
+          closePeer(payload.fromId);
+        }
+      });
+
+      ch.on('broadcast', { event: 'rtc_ice' }, async ({ payload }) => {
+        if (!payload || payload.targetId !== playerId || !payload.candidate) return;
+        const rec = peers.get(payload.fromId);
+        if (!rec) return;
+        try {
+          await rec.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+        } catch {
+          // ignore late ICE candidate
+        }
+      });
+
+      ch.on('broadcast', { event: 'ping' }, ({ payload }) => {
+        if (room?.hostId === playerId && payload?.fromId) {
+          rtBroadcast('pong', { targetId: payload.fromId, ts: payload.ts });
+        }
+      });
+
+      ch.on('broadcast', { event: 'pong' }, ({ payload }) => {
+        if (payload?.targetId === playerId && typeof payload.ts === 'number') {
+          pingMs = Math.max(1, Math.round(performance.now() - payload.ts));
+          notifyTransportChange();
+        }
       });
 
       ch.on('broadcast', { event: 'join_err' }, ({ payload }) => {
@@ -306,6 +619,7 @@ export function createClientNet(callbacks) {
         if (!resolved && !isHost && payload.room.players.some((p) => p.id === playerId)) {
           clearTimeout(joinAckTimer);
           resolved = true;
+          startPingLoop();
           resolve(room);
         }
         callbacks.onRoomUpdate?.(room, playerId);
@@ -321,6 +635,12 @@ export function createClientNet(callbacks) {
         if (!payload?.room) return;
         room = payload.room;
         callbacks.onReturnLobby?.(room, playerId);
+      });
+
+      ch.on('broadcast', { event: 'pose' }, ({ payload }) => {
+        if (payload?.pose && room?.hostId !== playerId) {
+          callbacks.onPose?.(payload.pose);
+        }
       });
 
       ch.on('broadcast', { event: 'snapshot' }, ({ payload }) => {
@@ -343,6 +663,7 @@ export function createClientNet(callbacks) {
 
       ch.on('broadcast', { event: 'player_leave' }, ({ payload }) => {
         if (!room || !payload?.id) return;
+        closePeer(payload.id);
         if (payload.id === room.hostId && room.hostId !== playerId) {
           cleanupRealtime();
           mode = 'idle';
@@ -360,6 +681,7 @@ export function createClientNet(callbacks) {
 
       ch.on('presence', { event: 'leave' }, ({ key }) => {
         if (!room || !key) return;
+        closePeer(key);
         if (key === room.hostId && room.hostId !== playerId) {
           cleanupRealtime();
           mode = 'idle';
@@ -394,7 +716,6 @@ export function createClientNet(callbacks) {
             callbacks.onRoomUpdate?.(room, playerId);
             resolve(room);
           } else {
-            // Send join request to Host (retry once after 1.2s in case of brief race)
             const sendJoin = () =>
               rtBroadcast('join_req', { id: me.id, name: me.name, chefStyle: me.chefStyle });
             sendJoin();
@@ -422,10 +743,18 @@ export function createClientNet(callbacks) {
     });
   }
 
+  // Cleanup cleanly when browser tab closes
+  window.addEventListener('beforeunload', () => {
+    if (mode === 'online_rt') {
+      rtBroadcast('player_leave', { id: playerId });
+      closeAllPeers();
+    }
+  });
+
   // =========================================================================
-  // PUBLIC API (Seamless across WS, Supabase Realtime WSS, and Solo)
+  // PUBLIC API
   // =========================================================================
-  async function createRoom(name, levelId, chefStyle = DEFAULT_CHEF_STYLES[0]) {
+  async function createRoom(name, levelId, chefStyle = DEFAULT_CHEF_STYLES[0], isTutorial = false) {
     const cleanName = String(name || 'Koki').trim().slice(0, 14) || 'Koki';
     const validLevel = LEVEL_MAP[levelId] ? levelId : LEVEL_DEFS[0].id;
     const validStyle = DEFAULT_CHEF_STYLES.includes(chefStyle) ? chefStyle : DEFAULT_CHEF_STYLES[0];
@@ -433,10 +762,10 @@ export function createClientNet(callbacks) {
     if (shouldTryDirectWS()) {
       try {
         await connectDirectWS();
-        sendWS({ type: 'create_room', name: cleanName, levelId: validLevel, chefStyle: validStyle });
+        sendWS({ type: 'create_room', name: cleanName, levelId: validLevel, chefStyle: validStyle, isTutorial });
         return;
       } catch {
-        // Fall back seamlessly to Supabase Realtime WSS!
+        // Seamless fallback to WebRTC + Supabase Realtime WSS
       }
     }
 
@@ -453,6 +782,7 @@ export function createClientNet(callbacks) {
       code,
       hostId: playerId,
       levelId: validLevel,
+      isTutorial: Boolean(isTutorial),
       status: 'lobby',
       players: [me],
     };
@@ -470,7 +800,7 @@ export function createClientNet(callbacks) {
         sendWS({ type: 'join_room', code: cleanCode, name: cleanName, chefStyle: validStyle });
         return;
       } catch {
-        // Fall back seamlessly to Supabase Realtime WSS!
+        // Seamless fallback to WebRTC + Supabase Realtime WSS
       }
     }
 
@@ -479,12 +809,23 @@ export function createClientNet(callbacks) {
     await subscribeRealtimeChannel(cleanCode, false, me);
   }
 
-  function selectLevel(levelId) {
+  function selectLevel(levelId, isTutorial) {
     if (!LEVEL_MAP[levelId]) return;
     if (mode === 'online_ws') {
-      sendWS({ type: 'select_level', levelId });
+      sendWS({ type: 'select_level', levelId, isTutorial });
     } else if (mode === 'online_rt' && room && room.hostId === playerId) {
-      room = { ...room, levelId };
+      room = { ...room, levelId, ...(typeof isTutorial === 'boolean' ? { isTutorial } : {}) };
+      rtBroadcast('room_state', { room });
+      callbacks.onRoomUpdate?.(room, playerId);
+    }
+  }
+
+  function setTutorial(flag) {
+    const next = Boolean(flag);
+    if (mode === 'online_ws') {
+      sendWS({ type: 'set_tutorial', isTutorial: next });
+    } else if (mode === 'online_rt' && room && room.hostId === playerId) {
+      room = { ...room, isTutorial: next };
       rtBroadcast('room_state', { room });
       callbacks.onRoomUpdate?.(room, playerId);
     }
@@ -498,13 +839,16 @@ export function createClientNet(callbacks) {
     }
   }
 
-  function restartGame(levelId) {
+  function restartGame(levelId, isTutorial) {
     if (mode === 'solo') {
       const p0 = room?.players?.[0];
-      startSolo(levelId || soloSim?.sim.levelId || 'bistro_sunlit', p0?.name || 'Koki', p0?.chefStyle);
+      const nextTut = typeof isTutorial === 'boolean' ? isTutorial : Boolean(room?.isTutorial);
+      startSolo(levelId || soloSim?.sim.levelId || 'bistro_sunlit', p0?.name || 'Koki', p0?.chefStyle, nextTut);
     } else if (mode === 'online_ws') {
+      if (typeof isTutorial === 'boolean') sendWS({ type: 'set_tutorial', isTutorial });
       sendWS({ type: 'restart_game' });
     } else if (mode === 'online_rt') {
+      if (typeof isTutorial === 'boolean' && room) room = { ...room, isTutorial };
       hostStartMatch();
     }
   }
@@ -525,6 +869,7 @@ export function createClientNet(callbacks) {
   }
 
   function leave() {
+    stopPingLoop();
     if (mode === 'online_ws') {
       sendWS({ type: 'leave_room' });
     } else if (mode === 'online_rt') {
@@ -536,7 +881,7 @@ export function createClientNet(callbacks) {
     mode = 'idle';
   }
 
-  function startSolo(levelId, playerName = 'Chef', chefStyle = DEFAULT_CHEF_STYLES[0]) {
+  function startSolo(levelId, playerName = 'Chef', chefStyle = DEFAULT_CHEF_STYLES[0], isTutorial = false) {
     leave();
     mode = 'solo';
     activeChefIdx = 0;
@@ -546,8 +891,8 @@ export function createClientNet(callbacks) {
       { id: 'p1', name: playerName, color: CHEF_COLORS[0], chefStyle },
       { id: 'p2', name: 'Partner', color: CHEF_COLORS[1], chefStyle: partnerStyle },
     ];
-    room = { code: 'SOLO', hostId: 'p1', levelId, status: 'playing', players };
-    soloSim = createKitchenSim(levelId, players);
+    room = { code: 'SOLO', hostId: 'p1', levelId, isTutorial: Boolean(isTutorial), status: 'playing', players };
+    soloSim = createKitchenSim(levelId, players, { tutorial: Boolean(isTutorial) });
     callbacks.onGameStart?.(room, soloSim.getSnapshot(), 'p1', 'solo');
   }
 
@@ -582,7 +927,8 @@ export function createClientNet(callbacks) {
     const changed =
       mx !== lastSentInput.moveX || mz !== lastSentInput.moveZ || wh !== lastSentInput.workHold;
     const stoppedNow = mx === 0 && mz === 0 && (lastSentInput.moveX !== 0 || lastSentInput.moveZ !== 0);
-    const minGap = mode === 'online_rt' ? 45 : 33;
+    const p2pReady = mode === 'online_rt' && hasActiveP2P();
+    const minGap = mode === 'online_ws' || p2pReady ? 33 : 42;
 
     if (!changed) return;
     if (!stoppedNow && wh === lastSentInput.workHold && nowMs - lastSendAt < minGap) return;
@@ -594,6 +940,15 @@ export function createClientNet(callbacks) {
     if (mode === 'online_ws') {
       sendWS({ type: 'input', input: clean });
     } else {
+      const hostPeer = room ? peers.get(room.hostId) : null;
+      if (hostPeer?.ready && hostPeer.fast?.readyState === 'open') {
+        try {
+          hostPeer.fast.send(JSON.stringify({ type: 'guest_input', input: clean }));
+          return;
+        } catch {
+          hostPeer.ready = false;
+        }
+      }
       rtBroadcast('guest_input', { fromId: playerId, input: clean });
     }
   }
@@ -608,6 +963,15 @@ export function createClientNet(callbacks) {
       if (room?.hostId === playerId && hostSim) {
         hostSim.triggerAction(playerId, action);
       } else {
+        const hostPeer = room ? peers.get(room.hostId) : null;
+        if (hostPeer?.ready && hostPeer.reliable?.readyState === 'open') {
+          try {
+            hostPeer.reliable.send(JSON.stringify({ type: 'guest_input', action }));
+            return;
+          } catch {
+            hostPeer.ready = false;
+          }
+        }
         rtBroadcast('guest_input', { fromId: playerId, action });
       }
     }
@@ -625,6 +989,7 @@ export function createClientNet(callbacks) {
     createRoom,
     joinRoom,
     selectLevel,
+    setTutorial,
     startOnlineGame,
     startSolo,
     restartGame,
@@ -635,10 +1000,11 @@ export function createClientNet(callbacks) {
     sendAction,
     stepSolo,
     getMode: () => (mode === 'online_ws' || mode === 'online_rt' ? 'online' : mode),
-    getTransportLabel: () =>
-      mode === 'online_rt' ? 'Supabase WSS' : mode === 'online_ws' ? 'Server WS' : 'Solo',
+    getTransportLabel,
+    getPingMs: () => pingMs,
     getPlayerId: () => playerId,
     getRoom: () => room,
     isHost: () => !room || room.hostId === playerId,
+    isGuestOnline: () => (mode === 'online_ws' || (mode === 'online_rt' && room?.hostId !== playerId)),
   };
 }

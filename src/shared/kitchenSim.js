@@ -13,11 +13,11 @@ import {
 } from './recipes.js';
 import { LEVEL_MAP, TILE, TILE_TYPE, gridToWorld, parseLevelGrid } from './levels.js';
 
-const CHEF_RADIUS = 0.42 * TILE;
-const MOVE_SPEED = 5.4;
-const DASH_SPEED = 14.5;
-const DASH_DURATION = 0.16;
-const DASH_COOLDOWN = 1.05;
+export const CHEF_RADIUS = 0.42 * TILE;
+export const MOVE_SPEED = 5.4;
+export const DASH_SPEED = 14.5;
+export const DASH_DURATION = 0.16;
+export const DASH_COOLDOWN = 1.05;
 const WASH_TIME = 1.75;
 const MAX_ORDERS = 5;
 const PLATE_RETURN_DELAY = 5.2;
@@ -30,8 +30,112 @@ function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-function isSolidTile(tile) {
+export function isSolidTile(tile) {
   return tile && tile.type !== TILE_TYPE.FLOOR;
+}
+
+// Exported circle-vs-grid sliding collision helper (reused by Client-Side Prediction!)
+export function resolveChefCollisions(chef, tiles, cols, rows) {
+  const minX = -((cols - 1) / 2) * TILE;
+  const maxX = ((cols - 1) / 2) * TILE;
+  const minZ = -((rows - 1) / 2) * TILE;
+  const maxZ = ((rows - 1) / 2) * TILE;
+  chef.x = clamp(chef.x, minX, maxX);
+  chef.z = clamp(chef.z, minZ, maxZ);
+
+  const half = TILE * 0.5;
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < tiles.length; i++) {
+      const t = tiles[i];
+      if (!isSolidTile(t)) continue;
+      const nearX = clamp(chef.x, t.x - half, t.x + half);
+      const nearZ = clamp(chef.z, t.z - half, t.z + half);
+      const dx = chef.x - nearX;
+      const dz = chef.z - nearZ;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < CHEF_RADIUS * CHEF_RADIUS) {
+        if (distSq > 1e-6) {
+          const dist = Math.sqrt(distSq);
+          const push = CHEF_RADIUS - dist;
+          chef.x += (dx / dist) * push;
+          chef.z += (dz / dist) * push;
+        } else {
+          const ox = half + CHEF_RADIUS - Math.abs(chef.x - t.x);
+          const oz = half + CHEF_RADIUS - Math.abs(chef.z - t.z);
+          if (ox < oz) chef.x += chef.x < t.x ? -ox : ox;
+          else chef.z += chef.z < t.z ? -oz : oz;
+        }
+      }
+    }
+  }
+}
+
+// Exported chef movement + dash step helper (reused identically by Client-Side Prediction!)
+export function stepChefMotion(chef, dt, tiles, cols, rows) {
+  chef.dashCooldown = Math.max(0, (chef.dashCooldown || 0) - dt);
+
+  let mx = chef.input?.moveX || 0;
+  let mz = chef.input?.moveZ || 0;
+  const mag = Math.hypot(mx, mz);
+  if (mag > 1) {
+    mx /= mag;
+    mz /= mag;
+  }
+
+  if (chef.dashTimer > 0) {
+    chef.dashTimer = Math.max(0, chef.dashTimer - dt);
+    chef.vx = chef.dashDirX * DASH_SPEED;
+    chef.vz = chef.dashDirZ * DASH_SPEED;
+  } else {
+    const targetVx = mx * MOVE_SPEED;
+    const targetVz = mz * MOVE_SPEED;
+    const blend = 1 - Math.exp(-dt * 18);
+    chef.vx += (targetVx - chef.vx) * blend;
+    chef.vz += (targetVz - chef.vz) * blend;
+    if (mag > 0.08) {
+      const targetRot = Math.atan2(mx, mz);
+      let diff = targetRot - chef.rot;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      chef.rot += diff * Math.min(1, dt * 16);
+    }
+  }
+
+  chef.x += chef.vx * dt;
+  chef.z += chef.vz * dt;
+  chef.speed = Math.hypot(chef.vx, chef.vz);
+  resolveChefCollisions(chef, tiles, cols, rows);
+}
+
+export function findTargetTileIndex(chef, tiles, cols, rows) {
+  const fx = Math.sin(chef.rot);
+  const fz = Math.cos(chef.rot);
+  let bestIdx = -1;
+  let bestScore = Infinity;
+
+  const baseCol = Math.round(chef.x / TILE + (cols - 1) / 2);
+  const baseRow = Math.round(chef.z / TILE + (rows - 1) / 2);
+
+  for (let r = baseRow - 1; r <= baseRow + 1; r++) {
+    for (let c = baseCol - 1; c <= baseCol + 1; c++) {
+      if (c < 0 || c >= cols || r < 0 || r >= rows) continue;
+      const idx = r * cols + c;
+      const t = tiles[idx];
+      if (!isSolidTile(t)) continue;
+      const dx = t.x - chef.x;
+      const dz = t.z - chef.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > TILE * 1.48 || dist < 0.01) continue;
+      const dot = (dx * fx + dz * fz) / dist;
+      if (dot < 0.25) continue;
+      const score = dist - dot * 0.72;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+  }
+  return bestIdx;
 }
 
 export function createKitchenSim(levelId, playerList = [], options = {}) {
@@ -125,9 +229,16 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     };
   });
 
+  const isTutorial = Boolean(options.tutorial);
+  const tutorialQueue = isTutorial ? [...levelDef.recipes] : [];
+
   const sim = {
     levelId: levelDef.id,
     levelDef,
+    isTutorial,
+    tutorialQueue,
+    tutorialIndex: 0,
+    tutorialDone: [],
     cols,
     rows,
     tiles,
@@ -175,11 +286,12 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     return sim.chefs.find((c) => c.id === chefId) || null;
   }
 
-  function spawnOrder() {
+  function spawnOrder(forcedRecipeId = null) {
     if (sim.orders.length >= MAX_ORDERS) return;
     const pool = levelDef.recipes;
-    const recipeId = pool[Math.floor(rng() * pool.length)];
+    const recipeId = forcedRecipeId || pool[Math.floor(rng() * pool.length)];
     const recipe = RECIPES[recipeId];
+    if (!recipe) return;
     const order = {
       id: nextOrderId++,
       recipeId,
@@ -196,76 +308,21 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     emit('order_new', { orderId: order.id, recipeId });
   }
 
-  // Spawn 2 initial orders so action starts immediately!
-  spawnOrder();
-  spawnOrder();
+  // Tutorial spawns 1 dish at a time; Normal mode starts with 2 orders
+  if (isTutorial) {
+    if (tutorialQueue.length > 0) spawnOrder(tutorialQueue[0]);
+  } else {
+    spawnOrder();
+    spawnOrder();
+  }
 
   // Compute the best solid station tile right in front of the chef
   function updateTargetTile(chef) {
-    const fx = Math.sin(chef.rot);
-    const fz = Math.cos(chef.rot);
-    let bestIdx = -1;
-    let bestScore = Infinity;
-
-    const baseCol = Math.round(chef.x / TILE + (cols - 1) / 2);
-    const baseRow = Math.round(chef.z / TILE + (rows - 1) / 2);
-
-    for (let r = baseRow - 1; r <= baseRow + 1; r++) {
-      for (let c = baseCol - 1; c <= baseCol + 1; c++) {
-        const t = tileAt(c, r);
-        if (!isSolidTile(t)) continue;
-        const dx = t.x - chef.x;
-        const dz = t.z - chef.z;
-        const dist = Math.hypot(dx, dz);
-        if (dist > TILE * 1.48 || dist < 0.01) continue;
-        const dot = (dx * fx + dz * fz) / dist;
-        if (dot < 0.25) continue;
-        // Favor straight ahead and close
-        const score = dist - dot * 0.72;
-        if (score < bestScore) {
-          bestScore = score;
-          bestIdx = tileIndexOf(t);
-        }
-      }
-    }
-    chef.targetTileIndex = bestIdx;
+    chef.targetTileIndex = findTargetTileIndex(chef, tiles, cols, rows);
   }
 
-  // Circle vs AABB sliding collision against all solid grid tiles
   function resolveCollisions(chef) {
-    const minX = -((cols - 1) / 2) * TILE;
-    const maxX = ((cols - 1) / 2) * TILE;
-    const minZ = -((rows - 1) / 2) * TILE;
-    const maxZ = ((rows - 1) / 2) * TILE;
-    chef.x = clamp(chef.x, minX, maxX);
-    chef.z = clamp(chef.z, minZ, maxZ);
-
-    const half = TILE * 0.5;
-    for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < tiles.length; i++) {
-        const t = tiles[i];
-        if (!isSolidTile(t)) continue;
-        const nearX = clamp(chef.x, t.x - half, t.x + half);
-        const nearZ = clamp(chef.z, t.z - half, t.z + half);
-        const dx = chef.x - nearX;
-        const dz = chef.z - nearZ;
-        const distSq = dx * dx + dz * dz;
-        if (distSq < CHEF_RADIUS * CHEF_RADIUS) {
-          if (distSq > 1e-6) {
-            const dist = Math.sqrt(distSq);
-            const push = CHEF_RADIUS - dist;
-            chef.x += (dx / dist) * push;
-            chef.z += (dz / dist) * push;
-          } else {
-            // Inside tile center fallback
-            const ox = half + CHEF_RADIUS - Math.abs(chef.x - t.x);
-            const oz = half + CHEF_RADIUS - Math.abs(chef.z - t.z);
-            if (ox < oz) chef.x += chef.x < t.x ? -ox : ox;
-            else chef.z += chef.z < t.z ? -oz : oz;
-          }
-        }
-      }
-    }
+    resolveChefCollisions(chef, tiles, cols, rows);
   }
 
   function findNearestFloorItem(chef) {
@@ -318,8 +375,21 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         total: gained,
         combo: sim.combo,
       });
-      // Immediately queue a new order if low
-      if (sim.orders.length < 2) spawnOrder();
+      // Tutorial progression: 1 of each recipe completes the tutorial!
+      if (sim.isTutorial) {
+        if (!sim.tutorialDone.includes(order.recipeId)) {
+          sim.tutorialDone.push(order.recipeId);
+        }
+        sim.tutorialIndex += 1;
+        if (sim.tutorialIndex >= sim.tutorialQueue.length) {
+          sim.gameOver = true;
+          emit('game_over', { score: sim.score, stars: 3, tutorialComplete: true });
+        } else {
+          spawnOrder(sim.tutorialQueue[sim.tutorialIndex]);
+        }
+      } else if (sim.orders.length < 2) {
+        spawnOrder();
+      }
     } else {
       sim.combo = 0;
       sim.failedCount += 1;
@@ -729,31 +799,33 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     dt = clamp(dt, 0, 0.05);
     sim.time += dt;
 
-    // 1. Shift timer
-    sim.timeLeft = Math.max(0, sim.timeLeft - dt);
-    if (sim.timeLeft <= 0) {
-      sim.gameOver = true;
-      emit('game_over', { score: sim.score, stars: getStarRating() });
-      return;
-    }
+    // 1. Shift timer (unlimited time in Tutorial Mode)
+    if (!sim.isTutorial) {
+      sim.timeLeft = Math.max(0, sim.timeLeft - dt);
+      if (sim.timeLeft <= 0) {
+        sim.gameOver = true;
+        emit('game_over', { score: sim.score, stars: getStarRating() });
+        return;
+      }
 
-    // 2. Order spawning & countdown
-    sim.orderTimer -= dt;
-    if (sim.orderTimer <= 0) {
-      spawnOrder();
-      sim.orderTimer = levelDef.orderInterval * (sim.timeLeft < 60 ? 0.85 : 1.0);
-    }
+      // 2. Order spawning & countdown
+      sim.orderTimer -= dt;
+      if (sim.orderTimer <= 0) {
+        spawnOrder();
+        sim.orderTimer = levelDef.orderInterval * (sim.timeLeft < 60 ? 0.85 : 1.0);
+      }
 
-    for (let i = sim.orders.length - 1; i >= 0; i--) {
-      const o = sim.orders[i];
-      o.timeLeft -= dt;
-      if (o.timeLeft <= 0) {
-        sim.orders.splice(i, 1);
-        sim.combo = 0;
-        sim.failedCount += 1;
-        const penalty = Math.min(sim.score, 20);
-        sim.score -= penalty;
-        emit('order_expire', { orderId: o.id, penalty });
+      for (let i = sim.orders.length - 1; i >= 0; i--) {
+        const o = sim.orders[i];
+        o.timeLeft -= dt;
+        if (o.timeLeft <= 0) {
+          sim.orders.splice(i, 1);
+          sim.combo = 0;
+          sim.failedCount += 1;
+          const penalty = Math.min(sim.score, 20);
+          sim.score -= penalty;
+          emit('order_expire', { orderId: o.id, penalty });
+        }
       }
     }
 
@@ -776,42 +848,11 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     for (const chef of sim.chefs) {
       chef.actionAnim = Math.max(0, chef.actionAnim - dt * 5);
       chef.throwAnim = Math.max(0, chef.throwAnim - dt * 4);
-      chef.dashCooldown = Math.max(0, chef.dashCooldown - dt);
       chef.chopping = false;
       chef.washing = false;
       chef.spraying = false;
 
-      let mx = chef.input.moveX;
-      let mz = chef.input.moveZ;
-      const mag = Math.hypot(mx, mz);
-      if (mag > 1) {
-        mx /= mag;
-        mz /= mag;
-      }
-
-      if (chef.dashTimer > 0) {
-        chef.dashTimer = Math.max(0, chef.dashTimer - dt);
-        chef.vx = chef.dashDirX * DASH_SPEED;
-        chef.vz = chef.dashDirZ * DASH_SPEED;
-      } else {
-        const targetVx = mx * MOVE_SPEED;
-        const targetVz = mz * MOVE_SPEED;
-        const blend = 1 - Math.exp(-dt * 18);
-        chef.vx += (targetVx - chef.vx) * blend;
-        chef.vz += (targetVz - chef.vz) * blend;
-        if (mag > 0.08) {
-          const targetRot = Math.atan2(mx, mz);
-          let diff = targetRot - chef.rot;
-          while (diff > Math.PI) diff -= Math.PI * 2;
-          while (diff < -Math.PI) diff += Math.PI * 2;
-          chef.rot += diff * Math.min(1, dt * 16);
-        }
-      }
-
-      chef.x += chef.vx * dt;
-      chef.z += chef.vz * dt;
-      chef.speed = Math.hypot(chef.vx, chef.vz);
-      resolveCollisions(chef);
+      stepChefMotion(chef, dt, tiles, cols, rows);
       updateTargetTile(chef);
 
       // Hold-work actions
@@ -912,8 +953,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
             if (cw.cookProgress >= 1) {
               emit('cook_done', { x: tile.x, z: tile.z, kind: cw.kind });
             }
-          } else {
-            // Only start burning once fully filled and cooked
+          } else if (!sim.isTutorial) {
+            // Only start burning once fully filled and cooked (disabled in Tutorial so players can learn calmly)
             if (cw.ingredients.length >= needed) {
               const bTime = getBurnTimeForItem(cw) / cookMult;
               cw.burnProgress = Math.min(1, cw.burnProgress + dt / bTime);
@@ -962,11 +1003,165 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
   }
 
   function getStarRating() {
+    if (sim.isTutorial) return sim.gameOver ? 3 : sim.tutorialDone.length;
     const [s1, s2, s3] = levelDef.starThresholds;
     if (sim.score >= s3) return 3;
     if (sim.score >= s2) return 2;
     if (sim.score >= s1) return 1;
     return 0;
+  }
+
+  function getTutorialGuide() {
+    if (!sim.isTutorial) return null;
+    const order = sim.orders[0];
+    if (!order) {
+      return {
+        doneCount: sim.tutorialDone.length,
+        totalCount: sim.tutorialQueue.length,
+        recipeName: 'Selesai!',
+        stepText: 'Semua hidangan tutorial berhasil disajikan!',
+      };
+    }
+    const recipe = RECIPES[order.recipeId];
+    const allItems = [
+      ...sim.chefs.map((c) => c.heldItem).filter(Boolean),
+      ...tiles.map((t) => t.item).filter(Boolean),
+    ];
+
+    // Check if any plate already matches the tutorial order!
+    const readyPlate = allItems.find((it) => it.kind === 'plate' && matchPlateToOrder(it, order.recipeId));
+    if (readyPlate) {
+      return {
+        doneCount: sim.tutorialDone.length,
+        totalCount: sim.tutorialQueue.length,
+        recipeName: recipe.name,
+        stepText: 'Hidangan sudah siap di piring! Antar & tekan [Space] di jendela saji merah-putih!',
+      };
+    }
+
+    if (recipe.kind === 'soup') {
+      const ingType = recipe.requires[0].type;
+      const ingName = INGREDIENTS[ingType].name;
+      const pot = allItems.find((it) => it.kind === 'pot' && it.ingredients.some((x) => x.type === ingType));
+      if (pot && pot.ingredients.length >= 3 && pot.cookProgress >= 1) {
+        return {
+          doneCount: sim.tutorialDone.length,
+          totalCount: sim.tutorialQueue.length,
+          recipeName: recipe.name,
+          stepText: `Sup ${ingName} matang! Ambil Piring bersih [Space] lalu tuang dari panci [Space].`,
+        };
+      }
+      if (pot && pot.ingredients.length >= 3) {
+        return {
+          doneCount: sim.tutorialDone.length,
+          totalCount: sim.tutorialQueue.length,
+          recipeName: recipe.name,
+          stepText: `Tunggu Sup ${ingName} matang di kompor, lalu siapkan Piring bersih!`,
+        };
+      }
+      const inPot = pot ? pot.ingredients.length : 0;
+      const hasChopped = allItems.some((it) => it.kind === 'ingredient' && it.type === ingType && it.state === 'chopped');
+      const hasRaw = allItems.some((it) => it.kind === 'ingredient' && it.type === ingType && it.state === 'raw');
+      if (hasChopped) {
+        return {
+          doneCount: sim.tutorialDone.length,
+          totalCount: sim.tutorialQueue.length,
+          recipeName: recipe.name,
+          stepText: `Masukkan ${ingName} potong ke dalam Panci di kompor (${inPot}/3) dengan [Space].`,
+        };
+      }
+      if (hasRaw) {
+        return {
+          doneCount: sim.tutorialDone.length,
+          totalCount: sim.tutorialQueue.length,
+          recipeName: recipe.name,
+          stepText: `Taruh ${ingName} di Talenan [Space], lalu tahan [E] sampai selesai dipotong!`,
+        };
+      }
+      return {
+        doneCount: sim.tutorialDone.length,
+        totalCount: sim.tutorialQueue.length,
+        recipeName: recipe.name,
+        stepText: `Ambil ${ingName} dari peti bahan [Space] (butuh 3 ${ingName} potong masuk panci: ${inPot}/3).`,
+      };
+    }
+
+    if (recipe.kind === 'salad') {
+      const hasLet = allItems.some(
+        (it) =>
+          (it.kind === 'ingredient' && it.type === 'lettuce' && it.state === 'chopped') ||
+          (it.kind === 'plate' && it.contents.some((c) => c.type === 'lettuce'))
+      );
+      const hasTom = allItems.some(
+        (it) =>
+          (it.kind === 'ingredient' && it.type === 'tomato' && it.state === 'chopped') ||
+          (it.kind === 'plate' && it.contents.some((c) => c.type === 'tomato'))
+      );
+      if (!hasLet) {
+        return {
+          doneCount: sim.tutorialDone.length,
+          totalCount: sim.tutorialQueue.length,
+          recipeName: recipe.name,
+          stepText: 'Ambil Selada dari peti [Space], taruh di Talenan, lalu tahan [E] untuk memotong.',
+        };
+      }
+      if (!hasTom) {
+        return {
+          doneCount: sim.tutorialDone.length,
+          totalCount: sim.tutorialQueue.length,
+          recipeName: recipe.name,
+          stepText: 'Ambil Tomat dari peti [Space], taruh di Talenan, lalu tahan [E] untuk memotong.',
+        };
+      }
+      return {
+        doneCount: sim.tutorialDone.length,
+        totalCount: sim.tutorialQueue.length,
+        recipeName: recipe.name,
+        stepText: 'Gabungkan Selada potong & Tomat potong di atas Piring bersih [Space], lalu sajikan!',
+      };
+    }
+
+    // Burger recipes
+    const pan = allItems.find((it) => it.kind === 'pan' && it.ingredients.length > 0);
+    const hasCookedMeat =
+      (pan && pan.cookProgress >= 1) ||
+      allItems.some((it) => it.kind === 'plate' && it.contents.some((c) => c.type === 'meat' && c.state === 'cooked'));
+    if (!hasCookedMeat) {
+      if (pan && pan.ingredients.length > 0) {
+        return {
+          doneCount: sim.tutorialDone.length,
+          totalCount: sim.tutorialQueue.length,
+          recipeName: recipe.name,
+          stepText: 'Daging sedang digoreng di wajan! Sambil menunggu, siapkan Roti & bahan pelengkap di Piring.',
+        };
+      }
+      const hasChoppedMeat = allItems.some((it) => it.kind === 'ingredient' && it.type === 'meat' && it.state === 'chopped');
+      if (hasChoppedMeat) {
+        return {
+          doneCount: sim.tutorialDone.length,
+          totalCount: sim.tutorialQueue.length,
+          recipeName: recipe.name,
+          stepText: 'Masukkan Daging potong ke Wajan di kompor [Space] untuk digoreng.',
+        };
+      }
+      return {
+        doneCount: sim.tutorialDone.length,
+        totalCount: sim.tutorialQueue.length,
+        recipeName: recipe.name,
+        stepText: 'Ambil Daging dari peti [Space], potong di Talenan (tahan [E]), lalu goreng di Wajan!',
+      };
+    }
+
+    const extras = recipe.requires
+      .filter((r) => r.type !== 'meat' && r.type !== 'bun')
+      .map((r) => INGREDIENTS[r.type].name);
+    const extraTxt = extras.length > 0 ? ` + ${extras.join(' & ')} potong` : '';
+    return {
+      doneCount: sim.tutorialDone.length,
+      totalCount: sim.tutorialQueue.length,
+      recipeName: recipe.name,
+      stepText: `Susun Roti + Daging matang${extraTxt} di atas Piring bersih [Space], lalu antar ke jendela saji!`,
+    };
   }
 
   function drainEvents() {
@@ -976,9 +1171,32 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     return out;
   }
 
+  // Lean 25-30 Hz pose packet (chef positions & velocities only)
+  function getPosePacket() {
+    return {
+      t: +sim.time.toFixed(3),
+      chefs: sim.chefs.map((c) => ({
+        id: c.id,
+        x: +c.x.toFixed(3),
+        z: +c.z.toFixed(3),
+        vx: +c.vx.toFixed(2),
+        vz: +c.vz.toFixed(2),
+        rot: +c.rot.toFixed(3),
+        speed: +c.speed.toFixed(2),
+        dashTimer: +c.dashTimer.toFixed(3),
+        targetTileIndex: c.targetTileIndex,
+        chopping: c.chopping,
+        washing: c.washing,
+        spraying: c.spraying,
+      })),
+    };
+  }
+
   function getSnapshot() {
     return {
       levelId: sim.levelId,
+      isTutorial: sim.isTutorial,
+      tutorialGuide: getTutorialGuide(),
       time: +sim.time.toFixed(2),
       timeLeft: +sim.timeLeft.toFixed(2),
       score: sim.score,
@@ -1009,6 +1227,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         chefStyle: c.chefStyle,
         x: +c.x.toFixed(3),
         z: +c.z.toFixed(3),
+        vx: +c.vx.toFixed(2),
+        vz: +c.vz.toFixed(2),
         rot: +c.rot.toFixed(3),
         speed: +c.speed.toFixed(2),
         dashTimer: +c.dashTimer.toFixed(3),
@@ -1055,6 +1275,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     setInput,
     triggerAction,
     getSnapshot,
+    getPosePacket,
     drainEvents,
     getStarRating,
   };
