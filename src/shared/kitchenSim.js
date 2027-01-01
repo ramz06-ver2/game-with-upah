@@ -1,0 +1,1058 @@
+// Headless deterministic simulation for Bistro Chaos 3D (Zero DOM / Zero Three.js)
+// Runs identically in Node.js (authoritative multiplayer server) and browser (Solo mode).
+
+import {
+  INGREDIENTS,
+  RECIPES,
+  canAddIngredientToPlate,
+  canAddToCookware,
+  canTransferCookwareToPlate,
+  getBurnTimeForItem,
+  getCookTimeForItem,
+  matchPlateToOrder,
+} from './recipes.js';
+import { LEVEL_MAP, TILE, TILE_TYPE, gridToWorld, parseLevelGrid } from './levels.js';
+
+const CHEF_RADIUS = 0.42 * TILE;
+const MOVE_SPEED = 5.4;
+const DASH_SPEED = 14.5;
+const DASH_DURATION = 0.16;
+const DASH_COOLDOWN = 1.05;
+const WASH_TIME = 1.75;
+const MAX_ORDERS = 5;
+const PLATE_RETURN_DELAY = 5.2;
+const GRAVITY = 19.0;
+
+export const CHEF_COLORS = ['#ff5c5c', '#3b82f6', '#10b981', '#f59e0b'];
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function isSolidTile(tile) {
+  return tile && tile.type !== TILE_TYPE.FLOOR;
+}
+
+export function createKitchenSim(levelId, playerList = [], options = {}) {
+  const levelDef = LEVEL_MAP[levelId] || LEVEL_MAP.bistro_sunlit;
+  const { rows, cols, tiles } = parseLevelGrid(levelDef);
+  const rng = options.rng || Math.random;
+
+  let nextItemId = 1;
+  let nextOrderId = 1;
+
+  function makeItem(spec) {
+    return { id: nextItemId++, ...spec };
+  }
+
+  function makeIngredient(type, state = 'raw') {
+    return makeItem({
+      kind: 'ingredient',
+      type,
+      state,
+      chopProgress: state === 'raw' ? 0 : 1,
+    });
+  }
+
+  function makeCookware(kind) {
+    return makeItem({
+      kind, // 'pot' | 'pan'
+      ingredients: [],
+      cookProgress: 0,
+      burnProgress: 0,
+      burned: false,
+      warned: false,
+    });
+  }
+
+  function makePlate(dirty = false) {
+    return makeItem({
+      kind: 'plate',
+      dirty,
+      washProgress: dirty ? 0 : 1,
+      contents: [],
+    });
+  }
+
+  function makeExtinguisher() {
+    return makeItem({ kind: 'extinguisher' });
+  }
+
+  // Place initial items from level definition
+  for (const tile of tiles) {
+    if (tile.initial === 'pot') tile.item = makeCookware('pot');
+    else if (tile.initial === 'pan') tile.item = makeCookware('pan');
+    else if (tile.initial === 'plate') tile.item = makePlate(false);
+    else if (tile.initial === 'extinguisher') tile.item = makeExtinguisher();
+  }
+
+  const players =
+    playerList.length > 0
+      ? playerList
+      : [
+          { id: 'p1', name: 'Chef 1', color: CHEF_COLORS[0] },
+          { id: 'p2', name: 'Chef 2', color: CHEF_COLORS[1] },
+        ];
+
+  const chefs = players.slice(0, 4).map((p, idx) => {
+    const sp = levelDef.spawns[idx] || levelDef.spawns[0];
+    const w = gridToWorld(sp.col, sp.row, cols, rows);
+    return {
+      id: p.id,
+      name: p.name || `Chef ${idx + 1}`,
+      color: p.color || CHEF_COLORS[idx % CHEF_COLORS.length],
+      x: w.x,
+      z: w.z,
+      vx: 0,
+      vz: 0,
+      rot: 0, // 0 = facing +Z (south), PI = facing -Z (north)
+      speed: 0,
+      dashTimer: 0,
+      dashCooldown: 0,
+      dashDirX: 0,
+      dashDirZ: 1,
+      heldItem: null,
+      targetTileIndex: -1,
+      chopping: false,
+      washing: false,
+      spraying: false,
+      chopTickTimer: 0,
+      input: { moveX: 0, moveZ: 0, workHold: false },
+      actionAnim: 0, // brief pop on interact/throw
+      throwAnim: 0,
+    };
+  });
+
+  const sim = {
+    levelId: levelDef.id,
+    levelDef,
+    cols,
+    rows,
+    tiles,
+    chefs,
+    orders: [],
+    floorItems: [], // { x, z, item }
+    projectiles: [], // { id, x, y, z, vx, vy, vz, item, ownerId, age }
+    pendingPlates: [], // countdown timers
+    events: [],
+    time: 0,
+    timeLeft: levelDef.duration,
+    score: 0,
+    combo: 0,
+    servedCount: 0,
+    failedCount: 0,
+    tipsTotal: 0,
+    firesOut: 0,
+    maxCombo: 0,
+    orderTimer: 1.5,
+    gameOver: false,
+    paused: false,
+  };
+
+  function emit(type, payload = {}) {
+    sim.events.push({ type, ...payload });
+  }
+
+  function tileAt(col, row) {
+    if (col < 0 || col >= cols || row < 0 || row >= rows) return null;
+    return tiles[row * cols + col];
+  }
+
+  function tileIndexOf(tile) {
+    if (!tile) return -1;
+    return tile.row * cols + tile.col;
+  }
+
+  function worldToGrid(x, z) {
+    const col = Math.round(x / TILE + (cols - 1) / 2);
+    const row = Math.round(z / TILE + (rows - 1) / 2);
+    return { col, row };
+  }
+
+  function findChef(chefId) {
+    return sim.chefs.find((c) => c.id === chefId) || null;
+  }
+
+  function spawnOrder() {
+    if (sim.orders.length >= MAX_ORDERS) return;
+    const pool = levelDef.recipes;
+    const recipeId = pool[Math.floor(rng() * pool.length)];
+    const recipe = RECIPES[recipeId];
+    const order = {
+      id: nextOrderId++,
+      recipeId,
+      name: recipe.name,
+      shortName: recipe.shortName,
+      points: recipe.points,
+      timeLeft: recipe.timeLimit,
+      timeLimit: recipe.timeLimit,
+      icons: recipe.icons,
+      kind: recipe.kind,
+      badgeGradient: recipe.badgeGradient,
+    };
+    sim.orders.push(order);
+    emit('order_new', { orderId: order.id, recipeId });
+  }
+
+  // Spawn 2 initial orders so action starts immediately!
+  spawnOrder();
+  spawnOrder();
+
+  // Compute the best solid station tile right in front of the chef
+  function updateTargetTile(chef) {
+    const fx = Math.sin(chef.rot);
+    const fz = Math.cos(chef.rot);
+    let bestIdx = -1;
+    let bestScore = Infinity;
+
+    const baseCol = Math.round(chef.x / TILE + (cols - 1) / 2);
+    const baseRow = Math.round(chef.z / TILE + (rows - 1) / 2);
+
+    for (let r = baseRow - 1; r <= baseRow + 1; r++) {
+      for (let c = baseCol - 1; c <= baseCol + 1; c++) {
+        const t = tileAt(c, r);
+        if (!isSolidTile(t)) continue;
+        const dx = t.x - chef.x;
+        const dz = t.z - chef.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > TILE * 1.48 || dist < 0.01) continue;
+        const dot = (dx * fx + dz * fz) / dist;
+        if (dot < 0.25) continue;
+        // Favor straight ahead and close
+        const score = dist - dot * 0.72;
+        if (score < bestScore) {
+          bestScore = score;
+          bestIdx = tileIndexOf(t);
+        }
+      }
+    }
+    chef.targetTileIndex = bestIdx;
+  }
+
+  // Circle vs AABB sliding collision against all solid grid tiles
+  function resolveCollisions(chef) {
+    const minX = -((cols - 1) / 2) * TILE;
+    const maxX = ((cols - 1) / 2) * TILE;
+    const minZ = -((rows - 1) / 2) * TILE;
+    const maxZ = ((rows - 1) / 2) * TILE;
+    chef.x = clamp(chef.x, minX, maxX);
+    chef.z = clamp(chef.z, minZ, maxZ);
+
+    const half = TILE * 0.5;
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < tiles.length; i++) {
+        const t = tiles[i];
+        if (!isSolidTile(t)) continue;
+        const nearX = clamp(chef.x, t.x - half, t.x + half);
+        const nearZ = clamp(chef.z, t.z - half, t.z + half);
+        const dx = chef.x - nearX;
+        const dz = chef.z - nearZ;
+        const distSq = dx * dx + dz * dz;
+        if (distSq < CHEF_RADIUS * CHEF_RADIUS) {
+          if (distSq > 1e-6) {
+            const dist = Math.sqrt(distSq);
+            const push = CHEF_RADIUS - dist;
+            chef.x += (dx / dist) * push;
+            chef.z += (dz / dist) * push;
+          } else {
+            // Inside tile center fallback
+            const ox = half + CHEF_RADIUS - Math.abs(chef.x - t.x);
+            const oz = half + CHEF_RADIUS - Math.abs(chef.z - t.z);
+            if (ox < oz) chef.x += chef.x < t.x ? -ox : ox;
+            else chef.z += chef.z < t.z ? -oz : oz;
+          }
+        }
+      }
+    }
+  }
+
+  function findNearestFloorItem(chef) {
+    let bestIdx = -1;
+    let bestDist = TILE * 0.95;
+    for (let i = 0; i < sim.floorItems.length; i++) {
+      const fi = sim.floorItems[i];
+      const d = Math.hypot(fi.x - chef.x, fi.z - chef.z);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  function servePlate(chef, plate, tile) {
+    // Match against oldest matching order first
+    let matchIdx = -1;
+    let bestTime = Infinity;
+    for (let i = 0; i < sim.orders.length; i++) {
+      const o = sim.orders[i];
+      if (matchPlateToOrder(plate, o.recipeId) && o.timeLeft < bestTime) {
+        bestTime = o.timeLeft;
+        matchIdx = i;
+      }
+    }
+
+    chef.heldItem = null;
+    chef.actionAnim = 1;
+    sim.pendingPlates.push(PLATE_RETURN_DELAY);
+
+    if (matchIdx >= 0) {
+      const order = sim.orders.splice(matchIdx, 1)[0];
+      sim.combo = Math.min(4, sim.combo + 1);
+      sim.maxCombo = Math.max(sim.maxCombo, sim.combo);
+      const timeRatio = clamp(order.timeLeft / order.timeLimit, 0, 1);
+      const tip = Math.round(order.points * 0.25 * timeRatio * (0.7 + sim.combo * 0.3));
+      const gained = order.points + tip;
+      sim.score += gained;
+      sim.tipsTotal += tip;
+      sim.servedCount += 1;
+      emit('serve_ok', {
+        orderId: order.id,
+        x: tile.x,
+        z: tile.z,
+        recipeId: order.recipeId,
+        points: order.points,
+        tip,
+        total: gained,
+        combo: sim.combo,
+      });
+      // Immediately queue a new order if low
+      if (sim.orders.length < 2) spawnOrder();
+    } else {
+      sim.combo = 0;
+      sim.failedCount += 1;
+      const penalty = Math.min(sim.score, 15);
+      sim.score -= penalty;
+      emit('serve_wrong', { x: tile.x, z: tile.z, penalty });
+    }
+  }
+
+  function handleInteract(chef) {
+    if (sim.gameOver || sim.paused) return;
+    chef.chopping = false;
+    chef.washing = false;
+    updateTargetTile(chef);
+
+    const tile = chef.targetTileIndex >= 0 ? tiles[chef.targetTileIndex] : null;
+    const held = chef.heldItem;
+
+    // 1. Check floor pickup if empty-handed and no item on targeted station
+    if (!held && (!tile || (!tile.item && tile.type !== TILE_TYPE.CRATE))) {
+      const fiIdx = findNearestFloorItem(chef);
+      if (fiIdx >= 0) {
+        const fi = sim.floorItems.splice(fiIdx, 1)[0];
+        chef.heldItem = fi.item;
+        chef.actionAnim = 1;
+        emit('pickup', { x: fi.x, z: fi.z, chefId: chef.id });
+        return;
+      }
+    }
+
+    if (!tile) {
+      // Drop item on floor if holding something and facing open space
+      if (held) {
+        const fx = chef.x + Math.sin(chef.rot) * (TILE * 0.55);
+        const fz = chef.z + Math.cos(chef.rot) * (TILE * 0.55);
+        const g = worldToGrid(fx, fz);
+        const dest = tileAt(g.col, g.row);
+        if (dest && !isSolidTile(dest)) {
+          sim.floorItems.push({ x: fx, z: fz, item: held });
+          chef.heldItem = null;
+          chef.actionAnim = 1;
+          emit('drop', { x: fx, z: fz, chefId: chef.id });
+        }
+      }
+      return;
+    }
+
+    const onTile = tile.item;
+
+    // 2. Serving Window
+    if (tile.type === TILE_TYPE.SERVING) {
+      if (held && held.kind === 'plate' && !held.dirty && held.contents.length > 0) {
+        servePlate(chef, held, tile);
+      } else {
+        emit('bump', { x: tile.x, z: tile.z });
+      }
+      return;
+    }
+
+    // 3. Trash Bin
+    if (tile.type === TILE_TYPE.TRASH) {
+      if (!held) return;
+      if (held.kind === 'ingredient') {
+        chef.heldItem = null;
+        chef.actionAnim = 1;
+        emit('trash', { x: tile.x, z: tile.z });
+      } else if (held.kind === 'plate' && !held.dirty && held.contents.length > 0) {
+        held.contents = [];
+        chef.actionAnim = 1;
+        emit('trash', { x: tile.x, z: tile.z });
+      } else if (held.kind === 'pot' || held.kind === 'pan') {
+        if (held.ingredients.length > 0 || held.burned) {
+          held.ingredients = [];
+          held.cookProgress = 0;
+          held.burnProgress = 0;
+          held.burned = false;
+          held.warned = false;
+          chef.actionAnim = 1;
+          emit('trash', { x: tile.x, z: tile.z });
+        }
+      }
+      return;
+    }
+
+    // 4. Ingredient Crate
+    if (tile.type === TILE_TYPE.CRATE) {
+      if (!held && !onTile) {
+        chef.heldItem = makeIngredient(tile.ingredient, 'raw');
+        chef.actionAnim = 1;
+        emit('pickup', { x: tile.x, z: tile.z, chefId: chef.id, ingredient: tile.ingredient });
+        return;
+      }
+      // Fall through to allow placing items on top of crate if needed
+    }
+
+    // 5. Smart combine when holding something and tile has something
+    if (held && onTile) {
+      // Held ingredient -> tile cookware
+      if ((onTile.kind === 'pot' || onTile.kind === 'pan') && canAddToCookware(onTile, held)) {
+        onTile.ingredients.push({ type: held.type, state: 'chopped' });
+        if (onTile.cookProgress >= 1) {
+          onTile.cookProgress = Math.max(0.15, onTile.cookProgress * 0.55);
+          onTile.burnProgress = 0;
+          onTile.warned = false;
+        }
+        chef.heldItem = null;
+        chef.actionAnim = 1;
+        emit('cook_add', { x: tile.x, z: tile.z, kind: onTile.kind, ingredient: held.type });
+        return;
+      }
+
+      // Held ingredient -> tile plate
+      if (onTile.kind === 'plate' && held.kind === 'ingredient' && canAddIngredientToPlate(onTile, held.type, held.state)) {
+        onTile.contents.push({ type: held.type, state: held.state });
+        chef.heldItem = null;
+        chef.actionAnim = 1;
+        emit('plate_add', { x: tile.x, z: tile.z, ingredient: held.type });
+        return;
+      }
+
+      // Held plate <- tile cookware
+      if (held.kind === 'plate' && (onTile.kind === 'pot' || onTile.kind === 'pan') && canTransferCookwareToPlate(onTile, held)) {
+        for (const ing of onTile.ingredients) {
+          held.contents.push({ type: ing.type, state: 'cooked' });
+        }
+        onTile.ingredients = [];
+        onTile.cookProgress = 0;
+        onTile.burnProgress = 0;
+        onTile.burned = false;
+        onTile.warned = false;
+        chef.actionAnim = 1;
+        emit('plate_add', { x: tile.x, z: tile.z, kind: onTile.kind });
+        return;
+      }
+
+      // Held cookware -> tile plate
+      if ((held.kind === 'pot' || held.kind === 'pan') && onTile.kind === 'plate' && canTransferCookwareToPlate(held, onTile)) {
+        for (const ing of held.ingredients) {
+          onTile.contents.push({ type: ing.type, state: 'cooked' });
+        }
+        held.ingredients = [];
+        held.cookProgress = 0;
+        held.burnProgress = 0;
+        held.burned = false;
+        held.warned = false;
+        chef.actionAnim = 1;
+        emit('plate_add', { x: tile.x, z: tile.z, kind: held.kind });
+        return;
+      }
+
+      // Held plate <- tile ingredient
+      if (held.kind === 'plate' && onTile.kind === 'ingredient' && canAddIngredientToPlate(held, onTile.type, onTile.state)) {
+        held.contents.push({ type: onTile.type, state: onTile.state });
+        tile.item = null;
+        chef.actionAnim = 1;
+        emit('plate_add', { x: tile.x, z: tile.z, ingredient: onTile.type });
+        return;
+      }
+
+      // If tile is stove, don't swap cookware with unrelated item accidentally
+      if (tile.type === TILE_TYPE.STOVE) return;
+
+      // Default: Swap on counters/chopping/conveyor
+      if (tile.type === TILE_TYPE.COUNTER || tile.type === TILE_TYPE.CHOPPING || tile.type === TILE_TYPE.CONVEYOR) {
+        tile.item = held;
+        chef.heldItem = onTile;
+        chef.actionAnim = 1;
+        emit('drop', { x: tile.x, z: tile.z, chefId: chef.id });
+      }
+      return;
+    }
+
+    // 6. Holding nothing + tile has item -> pick up!
+    if (!held && onTile) {
+      if (tile.type === TILE_TYPE.SINK && onTile.kind === 'plate' && onTile.dirty && onTile.washProgress < 1) {
+        // Allow picking up dirty plate or keep for washing (pick up is fine)
+      }
+      chef.heldItem = onTile;
+      tile.item = null;
+      chef.actionAnim = 1;
+      emit('pickup', { x: tile.x, z: tile.z, chefId: chef.id });
+      return;
+    }
+
+    // 7. Holding item + empty tile -> place down!
+    if (held && !onTile) {
+      // Only allow cookware or dirty plates on proper stations
+      if (tile.type === TILE_TYPE.STOVE) {
+        if (held.kind === 'pot' || held.kind === 'pan') {
+          tile.item = held;
+          chef.heldItem = null;
+          chef.actionAnim = 1;
+          emit('drop', { x: tile.x, z: tile.z, chefId: chef.id });
+        }
+        return;
+      }
+      if (tile.type === TILE_TYPE.SINK) {
+        if (held.kind === 'plate' && held.dirty) {
+          tile.item = held;
+          chef.heldItem = null;
+          chef.actionAnim = 1;
+          emit('drop', { x: tile.x, z: tile.z, chefId: chef.id });
+        }
+        return;
+      }
+      if (tile.type === TILE_TYPE.PLATE_RETURN) return;
+
+      tile.item = held;
+      chef.heldItem = null;
+      chef.actionAnim = 1;
+      emit('drop', { x: tile.x, z: tile.z, chefId: chef.id });
+    }
+  }
+
+  function handleThrow(chef) {
+    if (sim.gameOver || sim.paused) return;
+    if (!chef.heldItem) return;
+    if (chef.heldItem.kind !== 'ingredient') return; // Only throw ingredients like Overcooked 2!
+
+    const fx = Math.sin(chef.rot);
+    const fz = Math.cos(chef.rot);
+    const speed = 9.2;
+    sim.projectiles.push({
+      id: nextItemId++,
+      x: chef.x + fx * 0.45,
+      y: 1.35,
+      z: chef.z + fz * 0.45,
+      vx: fx * speed,
+      vy: 4.8,
+      vz: fz * speed,
+      item: chef.heldItem,
+      ownerId: chef.id,
+      age: 0,
+    });
+    chef.heldItem = null;
+    chef.throwAnim = 1;
+    emit('throw', { x: chef.x, z: chef.z, chefId: chef.id });
+  }
+
+  function handleWorkPress(chef) {
+    if (sim.gameOver || sim.paused) return;
+    updateTargetTile(chef);
+    const tile = chef.targetTileIndex >= 0 ? tiles[chef.targetTileIndex] : null;
+
+    // If holding extinguisher -> spraying happens while held
+    if (chef.heldItem && chef.heldItem.kind === 'extinguisher') return;
+
+    // If facing choppable item on chopping board -> chopping happens while held
+    if (
+      !chef.heldItem &&
+      tile &&
+      tile.type === TILE_TYPE.CHOPPING &&
+      tile.item &&
+      tile.item.kind === 'ingredient' &&
+      tile.item.state === 'raw' &&
+      INGREDIENTS[tile.item.type]?.choppable
+    ) {
+      return;
+    }
+
+    // If facing dirty plate in sink -> washing happens while held
+    if (
+      !chef.heldItem &&
+      tile &&
+      tile.type === TILE_TYPE.SINK &&
+      tile.item &&
+      tile.item.kind === 'plate' &&
+      tile.item.dirty
+    ) {
+      return;
+    }
+
+    // Otherwise if holding an ingredient -> throw it!
+    if (chef.heldItem && chef.heldItem.kind === 'ingredient') {
+      handleThrow(chef);
+    }
+  }
+
+  function handleDash(chef) {
+    if (sim.gameOver || sim.paused) return;
+    if (chef.dashCooldown > 0) return;
+    chef.dashTimer = DASH_DURATION;
+    chef.dashCooldown = DASH_COOLDOWN;
+    chef.dashDirX = Math.sin(chef.rot);
+    chef.dashDirZ = Math.cos(chef.rot);
+    emit('dash', { x: chef.x, z: chef.z, chefId: chef.id });
+  }
+
+  function setInput(chefId, input) {
+    const chef = findChef(chefId);
+    if (!chef) return;
+    chef.input.moveX = clamp(Number(input.moveX) || 0, -1, 1);
+    chef.input.moveZ = clamp(Number(input.moveZ) || 0, -1, 1);
+    chef.input.workHold = Boolean(input.workHold);
+  }
+
+  function triggerAction(chefId, action) {
+    const chef = findChef(chefId);
+    if (!chef) return;
+    if (action === 'interact') handleInteract(chef);
+    else if (action === 'dash') handleDash(chef);
+    else if (action === 'throw') handleThrow(chef);
+    else if (action === 'work') handleWorkPress(chef);
+  }
+
+  function stepProjectiles(dt) {
+    for (let i = sim.projectiles.length - 1; i >= 0; i--) {
+      const p = sim.projectiles[i];
+      p.age += dt;
+      p.x += p.vx * dt;
+      p.z += p.vz * dt;
+      p.vy -= GRAVITY * dt;
+      p.y += p.vy * dt;
+
+      const g = worldToGrid(p.x, p.z);
+      const tile = tileAt(g.col, g.row);
+
+      // Check landing on pot/pan mid-flight
+      if (tile && tile.item && (tile.item.kind === 'pot' || tile.item.kind === 'pan') && p.y <= 1.65 && p.vy < 0) {
+        if (canAddToCookware(tile.item, p.item)) {
+          tile.item.ingredients.push({ type: p.item.type, state: 'chopped' });
+          emit('cook_add', { x: tile.x, z: tile.z, kind: tile.item.kind, ingredient: p.item.type });
+          sim.projectiles.splice(i, 1);
+          continue;
+        }
+      }
+
+      // Check landing on counter / chopping board
+      if (tile && isSolidTile(tile) && p.y <= 1.15 && p.vy < 0 && p.age > 0.08) {
+        if (!tile.item && (tile.type === TILE_TYPE.COUNTER || tile.type === TILE_TYPE.CHOPPING || tile.type === TILE_TYPE.CONVEYOR)) {
+          tile.item = p.item;
+          emit('drop', { x: tile.x, z: tile.z });
+          sim.projectiles.splice(i, 1);
+          continue;
+        }
+        // Bounce onto floor or trash
+        if (tile.type === TILE_TYPE.TRASH) {
+          emit('trash', { x: tile.x, z: tile.z });
+          sim.projectiles.splice(i, 1);
+          continue;
+        }
+        p.vx *= -0.25;
+        p.vz *= -0.25;
+        p.vy = 0;
+      }
+
+      // Hit floor
+      if (p.y <= 0.25 || p.age > 2.5) {
+        const minX = -((cols - 1) / 2) * TILE;
+        const maxX = ((cols - 1) / 2) * TILE;
+        const minZ = -((rows - 1) / 2) * TILE;
+        const maxZ = ((rows - 1) / 2) * TILE;
+        const lx = clamp(p.x, minX, maxX);
+        const lz = clamp(p.z, minZ, maxZ);
+        sim.floorItems.push({ x: lx, z: lz, item: p.item });
+        emit('drop', { x: lx, z: lz });
+        sim.projectiles.splice(i, 1);
+      }
+    }
+  }
+
+  function stepConveyors(dt) {
+    const beltSpeed = 0.72; // tiles per second
+    const moved = new Set();
+
+    for (const tile of tiles) {
+      if (tile.type !== TILE_TYPE.CONVEYOR || !tile.item) continue;
+      if (moved.has(tile.item.id)) continue;
+
+      tile.conveyorProgress += beltSpeed * dt;
+      if (tile.conveyorProgress >= 1) {
+        const nx = tile.col + tile.conveyorDir.x;
+        const nz = tile.row + tile.conveyorDir.z;
+        const nextTile = tileAt(nx, nz);
+        if (nextTile && nextTile.type === TILE_TYPE.CONVEYOR && !nextTile.item) {
+          nextTile.item = tile.item;
+          nextTile.conveyorProgress = 0;
+          tile.item = null;
+          tile.conveyorProgress = 0;
+          moved.add(nextTile.item.id);
+        } else {
+          // Wrap around loop on same row if no adjacent belt
+          const oppDir = -tile.conveyorDir.x;
+          let scanCol = tile.col;
+          while (true) {
+            const prev = tileAt(scanCol + oppDir, tile.row);
+            if (prev && prev.type === TILE_TYPE.CONVEYOR) scanCol += oppDir;
+            else break;
+          }
+          const wrapTile = tileAt(scanCol, tile.row);
+          if (wrapTile && wrapTile !== tile && !wrapTile.item) {
+            wrapTile.item = tile.item;
+            wrapTile.conveyorProgress = 0;
+            tile.item = null;
+            tile.conveyorProgress = 0;
+            moved.add(wrapTile.item.id);
+          } else {
+            tile.conveyorProgress = 0.99;
+          }
+        }
+      }
+    }
+  }
+
+  function step(dt) {
+    if (sim.gameOver || sim.paused) return;
+    dt = clamp(dt, 0, 0.05);
+    sim.time += dt;
+
+    // 1. Shift timer
+    sim.timeLeft = Math.max(0, sim.timeLeft - dt);
+    if (sim.timeLeft <= 0) {
+      sim.gameOver = true;
+      emit('game_over', { score: sim.score, stars: getStarRating() });
+      return;
+    }
+
+    // 2. Order spawning & countdown
+    sim.orderTimer -= dt;
+    if (sim.orderTimer <= 0) {
+      spawnOrder();
+      sim.orderTimer = levelDef.orderInterval * (sim.timeLeft < 60 ? 0.85 : 1.0);
+    }
+
+    for (let i = sim.orders.length - 1; i >= 0; i--) {
+      const o = sim.orders[i];
+      o.timeLeft -= dt;
+      if (o.timeLeft <= 0) {
+        sim.orders.splice(i, 1);
+        sim.combo = 0;
+        sim.failedCount += 1;
+        const penalty = Math.min(sim.score, 20);
+        sim.score -= penalty;
+        emit('order_expire', { orderId: o.id, penalty });
+      }
+    }
+
+    // 3. Pending dirty plate returns
+    for (let i = sim.pendingPlates.length - 1; i >= 0; i--) {
+      sim.pendingPlates[i] -= dt;
+      if (sim.pendingPlates[i] <= 0) {
+        const retTile = tiles.find((t) => t.type === TILE_TYPE.PLATE_RETURN && !t.item) || tiles.find((t) => t.type === TILE_TYPE.COUNTER && !t.item);
+        if (retTile) {
+          retTile.item = makePlate(true);
+          sim.pendingPlates.splice(i, 1);
+          emit('plate_return', { x: retTile.x, z: retTile.z });
+        } else {
+          sim.pendingPlates[i] = 1.0; // wait for empty spot
+        }
+      }
+    }
+
+    // 4. Chefs movement, dash, chopping, washing, fire extinguishing
+    for (const chef of sim.chefs) {
+      chef.actionAnim = Math.max(0, chef.actionAnim - dt * 5);
+      chef.throwAnim = Math.max(0, chef.throwAnim - dt * 4);
+      chef.dashCooldown = Math.max(0, chef.dashCooldown - dt);
+      chef.chopping = false;
+      chef.washing = false;
+      chef.spraying = false;
+
+      let mx = chef.input.moveX;
+      let mz = chef.input.moveZ;
+      const mag = Math.hypot(mx, mz);
+      if (mag > 1) {
+        mx /= mag;
+        mz /= mag;
+      }
+
+      if (chef.dashTimer > 0) {
+        chef.dashTimer = Math.max(0, chef.dashTimer - dt);
+        chef.vx = chef.dashDirX * DASH_SPEED;
+        chef.vz = chef.dashDirZ * DASH_SPEED;
+      } else {
+        const targetVx = mx * MOVE_SPEED;
+        const targetVz = mz * MOVE_SPEED;
+        const blend = 1 - Math.exp(-dt * 18);
+        chef.vx += (targetVx - chef.vx) * blend;
+        chef.vz += (targetVz - chef.vz) * blend;
+        if (mag > 0.08) {
+          const targetRot = Math.atan2(mx, mz);
+          let diff = targetRot - chef.rot;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          chef.rot += diff * Math.min(1, dt * 16);
+        }
+      }
+
+      chef.x += chef.vx * dt;
+      chef.z += chef.vz * dt;
+      chef.speed = Math.hypot(chef.vx, chef.vz);
+      resolveCollisions(chef);
+      updateTargetTile(chef);
+
+      // Hold-work actions
+      if (chef.input.workHold) {
+        const tile = chef.targetTileIndex >= 0 ? tiles[chef.targetTileIndex] : null;
+
+        // Spraying fire extinguisher
+        if (chef.heldItem && chef.heldItem.kind === 'extinguisher') {
+          chef.spraying = true;
+          const fx = Math.sin(chef.rot);
+          const fz = Math.cos(chef.rot);
+          for (const t of tiles) {
+            if (t.fire <= 0) continue;
+            const dx = t.x - chef.x;
+            const dz = t.z - chef.z;
+            const dist = Math.hypot(dx, dz);
+            if (dist < TILE * 2.5 && (dx * fx + dz * fz) / Math.max(0.01, dist) > 0.55) {
+              t.fire = Math.max(0, t.fire - dt * 0.95);
+              if (t.fire <= 0) {
+                t.fireSpreadTimer = 0;
+                sim.firesOut += 1;
+                emit('fire_out', { x: t.x, z: t.z });
+              }
+            }
+          }
+        } else if (
+          tile &&
+          tile.type === TILE_TYPE.CHOPPING &&
+          tile.item &&
+          tile.item.kind === 'ingredient' &&
+          tile.item.state === 'raw' &&
+          INGREDIENTS[tile.item.type]?.choppable
+        ) {
+          chef.chopping = true;
+          const def = INGREDIENTS[tile.item.type];
+          tile.item.chopProgress = Math.min(1, tile.item.chopProgress + dt / def.chopTime);
+          chef.chopTickTimer -= dt;
+          if (chef.chopTickTimer <= 0) {
+            chef.chopTickTimer = 0.24;
+            emit('chop_hit', { x: tile.x, z: tile.z, ingredient: tile.item.type });
+          }
+          if (tile.item.chopProgress >= 1) {
+            tile.item.state = 'chopped';
+            emit('chop_done', { x: tile.x, z: tile.z, ingredient: tile.item.type });
+          }
+        } else if (tile && tile.type === TILE_TYPE.SINK && tile.item && tile.item.kind === 'plate' && tile.item.dirty) {
+          chef.washing = true;
+          tile.item.washProgress = Math.min(1, tile.item.washProgress + dt / WASH_TIME);
+          chef.chopTickTimer -= dt;
+          if (chef.chopTickTimer <= 0) {
+            chef.chopTickTimer = 0.35;
+            emit('wash_tick', { x: tile.x, z: tile.z });
+          }
+          if (tile.item.washProgress >= 1) {
+            tile.item.dirty = false;
+            tile.item.contents = [];
+            emit('wash_done', { x: tile.x, z: tile.z });
+          }
+        }
+      }
+    }
+
+    // Gentle chef-to-chef separation so players can playfully bump each other
+    for (let i = 0; i < sim.chefs.length; i++) {
+      for (let j = i + 1; j < sim.chefs.length; j++) {
+        const a = sim.chefs[i];
+        const b = sim.chefs[j];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const d = Math.hypot(dx, dz);
+        const minDist = CHEF_RADIUS * 1.85;
+        if (d < minDist && d > 1e-4) {
+          const push = (minDist - d) * 0.5;
+          const nx = dx / d;
+          const nz = dz / d;
+          a.x -= nx * push;
+          a.z -= nz * push;
+          b.x += nx * push;
+          b.z += nz * push;
+          resolveCollisions(a);
+          resolveCollisions(b);
+        }
+      }
+    }
+
+    // 5. Stoves cooking & burning + fire spreading
+    const cookMult = levelDef.cookSpeedMult || 1.0;
+    for (const tile of tiles) {
+      if (tile.type === TILE_TYPE.STOVE && tile.item && (tile.item.kind === 'pot' || tile.item.kind === 'pan')) {
+        const cw = tile.item;
+        const needed = cw.kind === 'pot' ? 3 : 1;
+        if (cw.ingredients.length > 0 && !cw.burned) {
+          if (cw.cookProgress < 1) {
+            const cTime = getCookTimeForItem(cw) / cookMult;
+            // Cook slower if pot isn't full yet, or full speed when full
+            const fillFactor = cw.ingredients.length >= needed ? 1.0 : 0.45;
+            cw.cookProgress = Math.min(1, cw.cookProgress + (dt / cTime) * fillFactor);
+            if (cw.cookProgress >= 1) {
+              emit('cook_done', { x: tile.x, z: tile.z, kind: cw.kind });
+            }
+          } else {
+            // Only start burning once fully filled and cooked
+            if (cw.ingredients.length >= needed) {
+              const bTime = getBurnTimeForItem(cw) / cookMult;
+              cw.burnProgress = Math.min(1, cw.burnProgress + dt / bTime);
+              if (cw.burnProgress > 0.45 && !cw.warned) {
+                cw.warned = true;
+                emit('burn_warn', { x: tile.x, z: tile.z });
+              }
+              if (cw.burnProgress >= 1) {
+                cw.burned = true;
+                tile.fire = 1.0;
+                tile.fireSpreadTimer = 11.0;
+                emit('fire_start', { x: tile.x, z: tile.z });
+              }
+            }
+          }
+        }
+      }
+
+      if (tile.fire > 0) {
+        tile.fire = Math.min(1, tile.fire + dt * 0.08);
+        tile.fireSpreadTimer -= dt;
+        if (tile.fireSpreadTimer <= 0) {
+          tile.fireSpreadTimer = 12.0;
+          const dirs = [
+            [1, 0],
+            [-1, 0],
+            [0, 1],
+            [0, -1],
+          ];
+          const candidates = dirs
+            .map(([dc, dr]) => tileAt(tile.col + dc, tile.row + dr))
+            .filter((n) => n && isSolidTile(n) && n.fire <= 0 && n.type !== TILE_TYPE.SINK && n.type !== TILE_TYPE.SERVING);
+          if (candidates.length > 0) {
+            const target = candidates[Math.floor(rng() * candidates.length)];
+            target.fire = 0.75;
+            target.fireSpreadTimer = 12.0;
+            emit('fire_start', { x: target.x, z: target.z });
+          }
+        }
+      }
+    }
+
+    // 6. Conveyor belts & thrown projectiles
+    stepConveyors(dt);
+    stepProjectiles(dt);
+  }
+
+  function getStarRating() {
+    const [s1, s2, s3] = levelDef.starThresholds;
+    if (sim.score >= s3) return 3;
+    if (sim.score >= s2) return 2;
+    if (sim.score >= s1) return 1;
+    return 0;
+  }
+
+  function drainEvents() {
+    if (sim.events.length === 0) return [];
+    const out = sim.events;
+    sim.events = [];
+    return out;
+  }
+
+  function getSnapshot() {
+    return {
+      levelId: sim.levelId,
+      time: +sim.time.toFixed(2),
+      timeLeft: +sim.timeLeft.toFixed(2),
+      score: sim.score,
+      combo: sim.combo,
+      maxCombo: sim.maxCombo,
+      servedCount: sim.servedCount,
+      failedCount: sim.failedCount,
+      tipsTotal: sim.tipsTotal,
+      firesOut: sim.firesOut,
+      gameOver: sim.gameOver,
+      stars: getStarRating(),
+      orders: sim.orders.map((o) => ({
+        id: o.id,
+        recipeId: o.recipeId,
+        name: o.name,
+        shortName: o.shortName,
+        points: o.points,
+        timeLeft: +o.timeLeft.toFixed(2),
+        timeLimit: o.timeLimit,
+        icons: o.icons,
+        kind: o.kind,
+        badgeGradient: o.badgeGradient,
+      })),
+      chefs: sim.chefs.map((c) => ({
+        id: c.id,
+        name: c.name,
+        color: c.color,
+        x: +c.x.toFixed(3),
+        z: +c.z.toFixed(3),
+        rot: +c.rot.toFixed(3),
+        speed: +c.speed.toFixed(2),
+        dashTimer: +c.dashTimer.toFixed(3),
+        dashCooldown: +c.dashCooldown.toFixed(2),
+        heldItem: c.heldItem,
+        targetTileIndex: c.targetTileIndex,
+        chopping: c.chopping,
+        washing: c.washing,
+        spraying: c.spraying,
+        actionAnim: +c.actionAnim.toFixed(2),
+        throwAnim: +c.throwAnim.toFixed(2),
+      })),
+      // Only send dynamic tiles (items, fires, conveyor offset) to keep packets super lean
+      tiles: tiles
+        .map((t, idx) =>
+          t.item || t.fire > 0
+            ? {
+                i: idx,
+                item: t.item,
+                fire: +t.fire.toFixed(2),
+                cp: +t.conveyorProgress.toFixed(2),
+              }
+            : null
+        )
+        .filter(Boolean),
+      floorItems: sim.floorItems.map((fi) => ({
+        x: +fi.x.toFixed(2),
+        z: +fi.z.toFixed(2),
+        item: fi.item,
+      })),
+      projectiles: sim.projectiles.map((p) => ({
+        id: p.id,
+        x: +p.x.toFixed(2),
+        y: +p.y.toFixed(2),
+        z: +p.z.toFixed(2),
+        item: p.item,
+      })),
+    };
+  }
+
+  return {
+    sim,
+    step,
+    setInput,
+    triggerAction,
+    getSnapshot,
+    drainEvents,
+    getStarRating,
+  };
+}

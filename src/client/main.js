@@ -1,0 +1,536 @@
+// Entry point for Bistro Chaos 3D
+import './ui/styles.css';
+import * as THREE from 'three';
+import { LEVEL_DEFS, LEVEL_MAP, TILE_TYPE, parseLevelGrid } from '../shared/levels.js';
+import { INGREDIENTS } from '../shared/recipes.js';
+import { KitchenPipeline } from './render/pipeline.js';
+import { makeStudioEnv } from './render/textures.js';
+import { buildKitchenDiorama } from './render/kitchenMesh.js';
+import { createChefMesh } from './render/chefMesh.js';
+import { CHEF_IDS } from './render/characters.js';
+import { createCustomerQueue } from './render/customerMesh.js';
+import { createItemMesh, getItemVisualKey } from './render/foodMesh.js';
+import { createFxSystem } from './render/fx.js';
+import { createAudioSystem } from './audio/sound.js';
+import { createControls } from './input/controls.js';
+import { createClientNet } from './net/clientNet.js';
+import { createHud } from './ui/hud.js';
+
+const canvas = document.getElementById('game-canvas');
+const uiRoot = document.getElementById('ui-root');
+
+const renderer = new THREE.WebGLRenderer({
+  canvas,
+  antialias: false,
+  powerPreference: 'high-performance',
+});
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+let scale = 1.0;
+const getSize = () => [
+  Math.max(320, Math.round(window.innerWidth * Math.min(window.devicePixelRatio || 1, 1.75) * scale)),
+  Math.max(240, Math.round(window.innerHeight * Math.min(window.devicePixelRatio || 1, 1.75) * scale)),
+];
+
+const [initW, initH] = getSize();
+renderer.setSize(window.innerWidth, window.innerHeight, false);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75) * scale);
+
+const pipeline = new KitchenPipeline(renderer, initW, initH);
+const scene = new THREE.Scene();
+scene.environment = makeStudioEnv(renderer);
+scene.environmentIntensity = 0.35;
+
+const camera = new THREE.PerspectiveCamera(36, window.innerWidth / window.innerHeight, 0.5, 90);
+const baseCamPos = new THREE.Vector3(0, 17.2, 15.2);
+camera.position.copy(baseCamPos);
+camera.lookAt(0.4, 0.6, 0.4);
+
+// Balanced, rich lighting rig (updated per stage theme)
+const hemiLight = new THREE.HemisphereLight('#ffe8c4', '#4a2e1b', 0.42);
+const sunLight = new THREE.DirectionalLight('#ffdfaa', 1.55);
+sunLight.position.set(10, 19, 10);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.camera.near = 2;
+sunLight.shadow.camera.far = 48;
+const sBound = 15;
+sunLight.shadow.camera.left = -sBound;
+sunLight.shadow.camera.right = sBound;
+sunLight.shadow.camera.top = sBound;
+sunLight.shadow.camera.bottom = -sBound;
+sunLight.shadow.bias = -0.0005;
+sunLight.shadow.normalBias = 0.03;
+
+const fillLight = new THREE.DirectionalLight('#6d94d6', 0.32);
+fillLight.position.set(-12, 10, -8);
+
+const rimLight = new THREE.DirectionalLight('#ffc98a', 0.28);
+rimLight.position.set(0, 8, -14);
+
+scene.add(hemiLight, sunLight, fillLight, rimLight);
+
+// Audio, FX & 3D Customer Queue
+const audio = createAudioSystem();
+let fx = createFxSystem(scene);
+const customerQueue = createCustomerQueue(scene);
+
+// Active stage & dynamic entities
+let currentLevelId = LEVEL_DEFS[0].id;
+let chosenChefStyle = localStorage.getItem('bistro_chef') || CHEF_IDS[0];
+if (!CHEF_IDS.includes(chosenChefStyle)) chosenChefStyle = CHEF_IDS[0];
+let parsedGrid = null;
+let diorama = null;
+const chefMeshes = new Map();
+const floorItemMeshes = new Map();
+const projectileMeshes = new Map();
+let latestSnapshot = null;
+let screenState = 'menu'; // 'menu' | 'lobby' | 'play' | 'gameover'
+let camShake = 0;
+let steamAccum = 0;
+let smokeAccum = 0;
+
+function loadStageScene(levelId) {
+  currentLevelId = LEVEL_MAP[levelId] ? levelId : LEVEL_DEFS[0].id;
+  const levelDef = LEVEL_MAP[currentLevelId];
+  parsedGrid = parseLevelGrid(levelDef);
+
+  if (diorama) scene.remove(diorama.group);
+  for (const m of chefMeshes.values()) scene.remove(m.root);
+  chefMeshes.clear();
+  for (const m of floorItemMeshes.values()) scene.remove(m.mesh);
+  floorItemMeshes.clear();
+  for (const m of projectileMeshes.values()) scene.remove(m.mesh);
+  projectileMeshes.clear();
+
+  // Rich background tone & distant subtle fog so the kitchen stays razor-sharp
+  const th = levelDef.theme;
+  scene.background = new THREE.Color(th.trimColor).multiplyScalar(0.5);
+  scene.fog = new THREE.Fog(new THREE.Color(th.trimColor).multiplyScalar(0.5), 58, 115);
+  hemiLight.color.set(th.hemiSky);
+  hemiLight.groundColor.set(th.hemiGround);
+  hemiLight.intensity = 0.42;
+  sunLight.color.set(th.sunColor);
+  sunLight.intensity = th.sunIntensity;
+  fillLight.color.set(th.fillColor);
+  fillLight.intensity = th.fillIntensity;
+
+  diorama = buildKitchenDiorama(levelDef, parsedGrid);
+  scene.add(diorama.group);
+
+  // Anchor 3D customer queue right outside the serving window
+  customerQueue.clear();
+  const serveTile = parsedGrid.tiles.find((t) => t.type === TILE_TYPE.SERVING);
+  if (serveTile) {
+    customerQueue.setServingAnchor(serveTile.x, serveTile.z);
+  }
+
+  // Place 4 HD preview chefs in menu backdrop (starting with player's chosen style!)
+  const orderedStyles = [chosenChefStyle, ...CHEF_IDS.filter((id) => id !== chosenChefStyle)];
+  const previewColors = ['#e06d44', '#ec4899', '#3b82f6', '#10b981'];
+  levelDef.spawns.slice(0, 4).forEach((sp, idx) => {
+    const cm = createChefMesh(previewColors[idx % 4], idx === 0, orderedStyles[idx % orderedStyles.length]);
+    const wx = (sp.col - (parsedGrid.cols - 1) / 2) * 1.6;
+    const wz = (sp.row - (parsedGrid.rows - 1) / 2) * 1.6;
+    cm.root.position.set(wx, 0, wz);
+    scene.add(cm.root);
+    chefMeshes.set(`preview_${idx}`, cm);
+  });
+}
+
+function clearPreviewChefs() {
+  for (const [k, v] of chefMeshes.entries()) {
+    if (k.startsWith('preview_')) {
+      scene.remove(v.root);
+      chefMeshes.delete(k);
+    }
+  }
+}
+
+loadStageScene(currentLevelId);
+
+function handleEvents(events) {
+  for (const ev of events) {
+    audio.playEvent(ev);
+    if (ev.type === 'chop_hit') {
+      const def = INGREDIENTS[ev.ingredient];
+      fx.burstChop(ev.x, ev.z, def?.color || '#ef4444');
+    } else if (ev.type === 'dash') {
+      fx.burstDash(ev.x, ev.z);
+    } else if (ev.type === 'serve_ok') {
+      fx.burstServeConfetti(ev.x, ev.z);
+      camShake = Math.max(camShake, 0.25);
+      if (ev.orderId != null) customerQueue.triggerServe(ev.orderId);
+      hud.showCustomerBurst(`❤️ ⭐ +${ev.total}`, '#fde047');
+      hud.addPopup(ev.x, ev.z, `+${ev.total}${ev.tip > 0 ? ` (Tip +${ev.tip})` : ''}`, '#fde047');
+    } else if (ev.type === 'serve_wrong') {
+      camShake = Math.max(camShake, 0.35);
+      hud.addPopup(ev.x, ev.z, `SALAH -${ev.penalty}`, '#fb7185');
+    } else if (ev.type === 'order_expire') {
+      camShake = Math.max(camShake, 0.38);
+      hud.showCustomerBurst(`💢 Kecewa -${ev.penalty}`, '#fb7185');
+      hud.addPopup(0, -1.5, `TELAT -${ev.penalty}`, '#fb7185');
+    } else if (ev.type === 'fire_start') {
+      camShake = Math.max(camShake, 0.45);
+      hud.addPopup(ev.x, ev.z, 'API! 🔥', '#fb923c');
+    } else if (ev.type === 'fire_out') {
+      hud.addPopup(ev.x, ev.z, 'PADAM! ✓', '#38bdf8');
+    } else if (ev.type === 'game_over') {
+      screenState = 'gameover';
+      if (latestSnapshot) {
+        latestSnapshot.gameOver = true;
+        latestSnapshot.score = ev.score;
+        latestSnapshot.stars = ev.stars;
+        hud.renderGameOver(latestSnapshot);
+      }
+    }
+  }
+}
+
+const net = createClientNet({
+  onRoomUpdate(room, pid) {
+    if (room.levelId !== currentLevelId) loadStageScene(room.levelId);
+    screenState = 'lobby';
+    hud.setScreen('lobby', { room, playerId: pid, mode: 'online' });
+  },
+  onGameStart(room, snapshot, pid, mode) {
+    audio.unlock();
+    audio.startMusic();
+    audio.setPanic(false);
+    loadStageScene(room.levelId);
+    clearPreviewChefs();
+    latestSnapshot = snapshot;
+    screenState = 'play';
+    hud.setScreen('play', { room, playerId: pid, mode });
+  },
+  onReturnLobby(room, pid) {
+    audio.stopMusic();
+    screenState = 'lobby';
+    loadStageScene(room.levelId);
+    hud.setScreen('lobby', { room, playerId: pid, mode: 'online' });
+  },
+  onReturnMenu() {
+    audio.stopMusic();
+    screenState = 'menu';
+    loadStageScene(currentLevelId);
+    hud.setScreen('menu');
+  },
+  onSnapshot(snap) {
+    latestSnapshot = snap;
+    if (snap.gameOver && screenState !== 'gameover') {
+      screenState = 'gameover';
+      hud.renderGameOver(snap);
+    }
+  },
+  onEvents: handleEvents,
+  onError(msg) {
+    hud.setError(msg);
+  },
+});
+
+const hud = createHud(uiRoot, {
+  onPreviewLevel(levelId) {
+    loadStageScene(levelId);
+  },
+  onSelectChef(chefStyleId) {
+    chosenChefStyle = chefStyleId;
+    if (screenState === 'menu') loadStageScene(currentLevelId);
+  },
+  async onCreateRoom(name, levelId) {
+    audio.unlock();
+    try {
+      await net.createRoom(name, levelId);
+    } catch (e) {
+      hud.setError(e.message);
+    }
+  },
+  async onJoinRoom(code, name) {
+    audio.unlock();
+    try {
+      await net.joinRoom(code, name);
+    } catch (e) {
+      hud.setError(e.message);
+    }
+  },
+  onSelectLevel(levelId) {
+    net.selectLevel(levelId);
+  },
+  onStartOnline() {
+    net.startOnlineGame();
+  },
+  onStartSolo(levelId, name) {
+    net.startSolo(levelId, name);
+  },
+  onRestart(levelId) {
+    net.restartGame(levelId);
+  },
+  onReturnLobby() {
+    net.returnLobby();
+  },
+  onLeave() {
+    audio.stopMusic();
+    net.leave();
+    screenState = 'menu';
+    loadStageScene(currentLevelId);
+    hud.setScreen('menu');
+  },
+  onSwitchChef() {
+    net.switchSoloChef();
+  },
+  onToggleMute: () => audio.toggleMute(),
+  isMuted: () => audio.isMuted(),
+});
+
+hud.setScreen('menu');
+
+const controls = createControls({
+  onAction(action) {
+    if (screenState === 'play') {
+      audio.unlock();
+      net.sendAction(action);
+    }
+  },
+  onSwitchChef() {
+    if (screenState === 'play' && net.getMode() === 'solo') {
+      net.switchSoloChef();
+    }
+  },
+  onToggleMute() {
+    audio.toggleMute();
+  },
+});
+
+// Helper: project world point to screen pixels
+const tmpV = new THREE.Vector3();
+function projectToScreen(x, y, z) {
+  tmpV.set(x, y, z).project(camera);
+  if (tmpV.z > 1) return null;
+  return {
+    x: (tmpV.x * 0.5 + 0.5) * window.innerWidth,
+    y: (0.5 - tmpV.y * 0.5) * window.innerHeight,
+  };
+}
+
+function syncDynamicItems(snap) {
+  // Floor items
+  const liveFloorIds = new Set();
+  for (const fi of snap.floorItems || []) {
+    const id = fi.item.id;
+    liveFloorIds.add(id);
+    const key = getItemVisualKey(fi.item);
+    let rec = floorItemMeshes.get(id);
+    if (!rec || rec.key !== key) {
+      if (rec) scene.remove(rec.mesh);
+      const mesh = createItemMesh(fi.item, diorama.steelTex);
+      if (mesh) {
+        scene.add(mesh);
+        rec = { key, mesh };
+        floorItemMeshes.set(id, rec);
+      }
+    }
+    if (rec) rec.mesh.position.set(fi.x, 0.04, fi.z);
+  }
+  for (const [id, rec] of floorItemMeshes.entries()) {
+    if (!liveFloorIds.has(id)) {
+      scene.remove(rec.mesh);
+      floorItemMeshes.delete(id);
+    }
+  }
+
+  // Thrown projectiles
+  const liveProjIds = new Set();
+  for (const p of snap.projectiles || []) {
+    liveProjIds.add(p.id);
+    let rec = projectileMeshes.get(p.id);
+    if (!rec) {
+      const mesh = createItemMesh(p.item, diorama.steelTex);
+      if (mesh) {
+        scene.add(mesh);
+        rec = { mesh };
+        projectileMeshes.set(p.id, rec);
+      }
+    }
+    if (rec) {
+      rec.mesh.position.set(p.x, p.y, p.z);
+      rec.mesh.rotation.y += 0.25;
+      rec.mesh.rotation.x += 0.14;
+    }
+  }
+  for (const [id, rec] of projectileMeshes.entries()) {
+    if (!liveProjIds.has(id)) {
+      scene.remove(rec.mesh);
+      projectileMeshes.delete(id);
+    }
+  }
+}
+
+// Resize handling
+function handleResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  const [w, h] = getSize();
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75) * scale);
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  pipeline.resize(w, h);
+}
+window.addEventListener('resize', handleResize);
+
+// Auto WebGL context recovery
+canvas.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+});
+
+// Check if pipeline HalfFloat depth AO is supported cleanly; gracefully fall back if needed
+function checkPostSupport() {
+  try {
+    const gl = renderer.getContext();
+    if (!gl.getExtension('EXT_color_buffer_float') && !gl.getExtension('EXT_color_buffer_half_float')) {
+      pipeline.usePost = false;
+    }
+  } catch {
+    pipeline.usePost = false;
+  }
+}
+checkPostSupport();
+
+// Main loop with auto dynamic resolution scaling
+let lastTime = performance.now();
+let slowAvg = 0;
+let frameCount = 0;
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, (now - lastTime) / 1000);
+  lastTime = now;
+  const elapsed = now / 1000;
+
+  if (screenState === 'play') {
+    const input = controls.read();
+    net.sendInput(input, now);
+    if (net.getMode() === 'solo') {
+      net.stepSolo(dt);
+    }
+  }
+
+  // Camera framing (gentle cinematic orbit on menu/lobby, stable high-angle diorama during play)
+  if (screenState === 'menu' || screenState === 'lobby') {
+    camera.position.set(
+      Math.sin(elapsed * 0.22) * 3.8,
+      15.0 + Math.sin(elapsed * 0.35) * 0.6,
+      15.6 + Math.cos(elapsed * 0.22) * 1.4
+    );
+    camera.lookAt(0, 0.8, -0.4);
+  } else {
+    camShake = Math.max(0, camShake - dt * 1.8);
+    const sx = camShake > 0 ? (Math.random() - 0.5) * camShake * 0.8 : 0;
+    const sz = camShake > 0 ? (Math.random() - 0.5) * camShake * 0.8 : 0;
+    camera.position.set(baseCamPos.x + sx, baseCamPos.y, baseCamPos.z + sz);
+    camera.lookAt(0, 0.5, 0.5);
+  }
+
+  let panicAmt = 0;
+  if (latestSnapshot && (screenState === 'play' || screenState === 'gameover')) {
+    const myId = net.getPlayerId();
+    const myChef = latestSnapshot.chefs.find((c) => c.id === myId);
+    const targetIdx = myChef ? myChef.targetTileIndex : -1;
+
+    diorama.syncSnapshot(latestSnapshot, screenState === 'play' ? targetIdx : -1, elapsed);
+    syncDynamicItems(latestSnapshot);
+
+    // Sync chef meshes (assign distinct HD chef styles per player slot, with player's chosen style first!)
+    const orderedStyles = [chosenChefStyle, ...CHEF_IDS.filter((id) => id !== chosenChefStyle)];
+    const liveIds = new Set();
+    latestSnapshot.chefs.forEach((c, idx) => {
+      liveIds.add(c.id);
+      let cm = chefMeshes.get(c.id);
+      if (!cm) {
+        const styleId = orderedStyles[idx % orderedStyles.length];
+        cm = createChefMesh(c.color, c.id === myId, styleId);
+        scene.add(cm.root);
+        chefMeshes.set(c.id, cm);
+      }
+      cm.update(c, dt, c.id === myId, elapsed, diorama.steelTex);
+      if (c.spraying) fx.burstFoam(c.x, c.z, c.rot);
+    });
+    for (const [id, cm] of chefMeshes.entries()) {
+      if (!liveIds.has(id)) {
+        scene.remove(cm.root);
+        chefMeshes.delete(id);
+      }
+    }
+
+    // Ambient cooking steam & fire smoke
+    steamAccum += dt;
+    smokeAccum += dt;
+    if (steamAccum > 0.22) {
+      steamAccum = 0;
+      for (const t of latestSnapshot.tiles) {
+        if (t.item && (t.item.kind === 'pot' || t.item.kind === 'pan') && t.item.ingredients.length > 0 && !t.item.burned) {
+          const tile = parsedGrid.tiles[t.i];
+          if (tile) fx.burstSteam(tile.x, tile.z, t.item.kind === 'pot' ? 1.65 : 1.28);
+        }
+      }
+    }
+    if (smokeAccum > 0.14) {
+      smokeAccum = 0;
+      for (const t of latestSnapshot.tiles) {
+        if (t.fire > 0 || (t.item && t.item.burnProgress > 0.5)) {
+          const tile = parsedGrid.tiles[t.i];
+          if (tile) fx.burstSmoke(tile.x, tile.z, 1.7);
+        }
+      }
+    }
+
+    panicAmt = screenState === 'play' && latestSnapshot.timeLeft <= 30 ? 1.0 : 0.0;
+    audio.setPanic(panicAmt > 0.5);
+
+    const customerBubbles = customerQueue.sync(latestSnapshot.orders, dt, elapsed);
+
+    if (screenState === 'play') {
+      hud.updatePlayHud(latestSnapshot, parsedGrid.tiles, projectToScreen, customerBubbles);
+    }
+  } else if (diorama) {
+    diorama.syncSnapshot(null, -1, elapsed);
+    // Gentle idle animation for menu preview chefs
+    for (const [k, cm] of chefMeshes.entries()) {
+      if (k.startsWith('preview_')) {
+        const idx = Number(k.split('_')[1]) || 0;
+        cm.update(
+          {
+            x: cm.root.position.x,
+            z: cm.root.position.z,
+            rot: Math.sin(elapsed * 0.9 + idx * 2) * 0.65,
+            speed: 0,
+            dashTimer: 0,
+            actionAnim: 0,
+            chopping: false,
+            washing: false,
+            heldItem: null,
+          },
+          dt,
+          false,
+          elapsed,
+          diorama.steelTex
+        );
+      }
+    }
+  }
+
+  fx.update(dt);
+  pipeline.render(scene, camera, elapsed, panicAmt);
+
+  // Dynamic resolution scaling (adapted from Master game files)
+  if (++frameCount > 60) {
+    slowAvg = slowAvg * 0.95 + dt * 0.05;
+    if (frameCount > 150 && slowAvg > 1 / 38 && scale > 0.55) {
+      scale *= 0.85;
+      handleResize();
+      frameCount = 0;
+      slowAvg = 0;
+    }
+  }
+}
+
+requestAnimationFrame(animate);
