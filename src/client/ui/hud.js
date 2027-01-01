@@ -458,7 +458,7 @@ export function createHud(root, actions) {
         </div>
         <div class="dock-row">
           <button type="button" class="dock-btn" data-social="grab" title="Jambak teman 0,65s"><span class="dock-key">Z</span>✋ Jambak</button>
-          <button type="button" class="dock-btn" data-social="shove" title="Lempar teman 0,5 ubin"><span class="dock-key">X</span>💨 Lempar</button>
+          <button type="button" class="dock-btn" data-social="shove" title="Lempar teman 1,3 ubin"><span class="dock-key">X</span>💨 Lempar</button>
           <button type="button" class="dock-btn" data-social="bonk" title="Pukul teman (stun 0,8s)"><span class="dock-key">C</span>🔨 Pukul</button>
           <span id="social-cd-label" style="font-size:10.5px;color:#fde68a;font-weight:700;padding:0 4px;"></span>
           <button type="button" class="dock-btn" id="btn-qchat"><span class="dock-key">T</span>💬</button>
@@ -467,6 +467,7 @@ export function createHud(root, actions) {
           ${EMOTE_DEFS.map((em) => `<button type="button" class="dock-btn" data-emote="${em.id}" title="${em.label}"><span class="dock-key">${em.key}</span>${em.icon}</button>`).join('')}
         </div>
       </div>
+      <div id="freeze-overlay" class="freeze-overlay"></div>
       <div id="hud-timer" class="hud-timer">
         <svg viewBox="0 0 100 100">
           <circle cx="50" cy="50" r="42" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="8" />
@@ -506,6 +507,8 @@ export function createHud(root, actions) {
       lastTimerDash: '',
       lastTimerColor: '',
       lastTimerPanic: false,
+      lastFrozen: false,
+      freezeOverlay: screenLayer.querySelector('#freeze-overlay'),
       worldPool: new Map(),
       worldSeen: new Set(),
       lastWorldAt: 0,
@@ -811,6 +814,12 @@ export function createHud(root, actions) {
         hudRefs.lastTimerPanic = isPanic;
         hudRefs.timerEl.classList.toggle('panic', isPanic);
       }
+      const isFrozen = (snap.timeFreezeTimer || 0) > 0;
+      if (isFrozen !== hudRefs.lastFrozen) {
+        hudRefs.lastFrozen = isFrozen;
+        hudRefs.timerEl.classList.toggle('frozen', isFrozen);
+        if (hudRefs.freezeOverlay) hudRefs.freezeOverlay.classList.toggle('active', isFrozen);
+      }
     }
 
     // Order tickets with cartoon customer avatars & cached DOM references (zero per-frame querySelector!)
@@ -1099,8 +1108,7 @@ export function createHud(root, actions) {
         seen.add(key);
         const rec = getOrCreateWorldNode(key, 'tag');
         placeWorldAnchor(rec, pt.x, pt.y);
-        const statusPrefix = (c.stunTimer || 0) > 0 ? '💫 ' : (c.rootTimer || 0) > 0 ? '✋ ' : '';
-        const nameTxt = `${statusPrefix}${c.name}`;
+        const nameTxt = c.name;
         if (rec.lastText !== nameTxt) {
           rec.lastText = nameTxt;
           rec.el.textContent = nameTxt;

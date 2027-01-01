@@ -25,7 +25,10 @@ export const EMOTE_TYPES = ['angry', 'cry', 'happy', 'cool', 'fire', 'panic'];
 export const SOCIAL_COOLDOWN = 3.0; // Shared unified cooldown for grab/shove/bonk
 export const JAMBAK_DURATION = 0.65;
 export const STUN_DURATION = 0.8;
-export const THROW_TEAMMATE_DIST = TILE * 0.5; // 0.5 tile (0.8 world units)
+export const THROW_TEAMMATE_DIST = TILE * 1.3; // 1.3 tiles (2.08 world units)
+export const THROW_TEAMMATE_DURATION = 0.30;
+export const POWERUP_TTL = 10.0; // disappears after 10s if not picked up
+export const TIME_FREEZE_DURATION = 0.6; // rare freeze stops all timers for 0.6s
 export const BURN_DANGER_SECS = 5.5;
 export const WASH_TIME = 1.75;
 export const SPEED_BOOTS_DURATION = 8.0;
@@ -289,8 +292,11 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       rootTimer: 0,
       stunTimer: 0,
       knockbackTimer: 0,
+      knockbackDuration: 0,
       knockbackVx: 0,
       knockbackVz: 0,
+      socialAnimKind: null,
+      socialAnimTimer: 0,
       speedBoostTimer: 0,
       sharpKnifeTimer: 0,
       input: { moveX: 0, moveZ: 0, workHold: false },
@@ -330,8 +336,9 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     orders: [],
     floorItems: [], // { x, z, item }
     projectiles: [], // { id, x, y, z, vx, vy, vz, item, ownerId, age }
-    powerUps: [], // { id, type: 'speed_boots'|'sharp_knife', x, z, ttl }
+    powerUps: [], // { id, type: 'speed_boots'|'sharp_knife'|'time_freeze', x, z, ttl }
     powerUpSpawnTimer: 16.0,
+    timeFreezeTimer: 0,
     pendingPlates: [], // countdown timers
     events: [],
     time: 0,
@@ -409,12 +416,15 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       if (candidates.length === 0) return null;
       tile = candidates[Math.floor(rng() * candidates.length)];
     }
-    const type = forcedType === 'speed_boots' || forcedType === 'sharp_knife'
-      ? forcedType
-      : rng() < 0.5
-        ? 'speed_boots'
-        : 'sharp_knife';
-    const pu = { id: nextPowerUpId++, type, x: tile.x, z: tile.z, ttl: 18.0 };
+    const type =
+      forcedType === 'speed_boots' || forcedType === 'sharp_knife' || forcedType === 'time_freeze'
+        ? forcedType
+        : (() => {
+            const r = rng();
+            if (r < 0.15) return 'time_freeze'; // rare freeze power-up
+            return r < 0.575 ? 'speed_boots' : 'sharp_knife';
+          })();
+    const pu = { id: nextPowerUpId++, type, x: tile.x, z: tile.z, ttl: POWERUP_TTL };
     sim.powerUps.push(pu);
     emit('powerup_spawn', { id: pu.id, kind: type, x: tile.x, z: tile.z });
     return pu;
@@ -976,6 +986,9 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     // Unified 3.0s cooldown shared across grab, shove, and bonk!
     chef.socialCooldown = SOCIAL_COOLDOWN;
     chef.actionAnim = 1;
+    chef.rot = Math.atan2(target.x - chef.x, target.z - chef.z);
+    chef.socialAnimKind = kind;
+    chef.socialAnimTimer = kind === 'grab' ? JAMBAK_DURATION : 0.34;
     // IMPORTANT: Never drop or modify target.heldItem!
     if (kind === 'grab') {
       target.rootTimer = Math.max(target.rootTimer || 0, JAMBAK_DURATION);
@@ -985,9 +998,10 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       target.dashTimer = 0;
       emit('social_grab', { chefId: chef.id, targetId: target.id, x: target.x, z: target.z });
     } else if (kind === 'shove') {
-      const pushDur = 0.16;
+      const pushDur = THROW_TEAMMATE_DURATION;
       const fx = Math.sin(chef.rot);
       const fz = Math.cos(chef.rot);
+      target.knockbackDuration = pushDur;
       target.knockbackTimer = pushDur;
       target.knockbackVx = fx * (THROW_TEAMMATE_DIST / pushDur);
       target.knockbackVz = fz * (THROW_TEAMMATE_DIST / pushDur);
@@ -1207,48 +1221,54 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     if (sim.gameOver || sim.paused) return;
     dt = clamp(dt, 0, 0.05);
     sim.time += dt;
+    sim.timeFreezeTimer = Math.max(0, (sim.timeFreezeTimer || 0) - dt);
+    const frozen = sim.timeFreezeTimer > 0;
 
-    // 1. Shift timer (unlimited time in Tutorial Mode)
+    // 1. Shift timer (unlimited time in Tutorial Mode, paused during rare 0.6s Time Freeze)
     if (!sim.isTutorial) {
-      sim.timeLeft = Math.max(0, sim.timeLeft - dt);
-      if (sim.timeLeft <= 0) {
-        sim.gameOver = true;
-        sim.victory = false;
-        emit('game_over', {
-          victory: false,
-          score: sim.score,
-          stars: 0,
-          servedCount: sim.servedCount,
-          orderTarget: sim.orderTarget,
-        });
-        return;
-      }
+      if (!frozen) {
+        sim.timeLeft = Math.max(0, sim.timeLeft - dt);
+        if (sim.timeLeft <= 0) {
+          sim.gameOver = true;
+          sim.victory = false;
+          emit('game_over', {
+            victory: false,
+            score: sim.score,
+            stars: 0,
+            servedCount: sim.servedCount,
+            orderTarget: sim.orderTarget,
+          });
+          return;
+        }
 
-      // 2. Order spawning & countdown
-      sim.orderTimer -= dt;
-      if (sim.orderTimer <= 0) {
-        spawnOrder();
-        sim.orderTimer = levelDef.orderInterval * orderIntervalScale * (sim.timeLeft < 60 ? 0.85 : 1.0);
-      }
+        // 2. Order spawning & countdown
+        sim.orderTimer -= dt;
+        if (sim.orderTimer <= 0) {
+          spawnOrder();
+          sim.orderTimer = levelDef.orderInterval * orderIntervalScale * (sim.timeLeft < 60 ? 0.85 : 1.0);
+        }
 
-      for (let i = sim.orders.length - 1; i >= 0; i--) {
-        const o = sim.orders[i];
-        o.timeLeft -= dt;
-        if (o.timeLeft <= 0) {
-          sim.orders.splice(i, 1);
-          sim.combo = 0;
-          sim.failedCount += 1;
-          const penalty = Math.min(sim.score, 20);
-          sim.score -= penalty;
-          emit('order_expire', { orderId: o.id, penalty });
+        for (let i = sim.orders.length - 1; i >= 0; i--) {
+          const o = sim.orders[i];
+          o.timeLeft -= dt;
+          if (o.timeLeft <= 0) {
+            sim.orders.splice(i, 1);
+            sim.combo = 0;
+            sim.failedCount += 1;
+            const penalty = Math.min(sim.score, 20);
+            sim.score -= penalty;
+            emit('order_expire', { orderId: o.id, penalty });
+          }
         }
       }
 
-      // 2b. Floor power-up spawning & expiry
-      sim.powerUpSpawnTimer -= dt;
-      if (sim.powerUpSpawnTimer <= 0) {
-        spawnFloorPowerUp();
-        sim.powerUpSpawnTimer = 20.0 + rng() * 6.0;
+      // 2b. Floor power-up spawning & 10s expiry
+      if (!frozen) {
+        sim.powerUpSpawnTimer -= dt;
+        if (sim.powerUpSpawnTimer <= 0) {
+          spawnFloorPowerUp();
+          sim.powerUpSpawnTimer = 18.0 + rng() * 6.0;
+        }
       }
       for (let i = sim.powerUps.length - 1; i >= 0; i--) {
         sim.powerUps[i].ttl -= dt;
@@ -1282,6 +1302,10 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       chef.stunTimer = Math.max(0, (chef.stunTimer || 0) - dt);
       chef.speedBoostTimer = Math.max(0, (chef.speedBoostTimer || 0) - dt);
       chef.sharpKnifeTimer = Math.max(0, (chef.sharpKnifeTimer || 0) - dt);
+      if (chef.socialAnimTimer > 0) {
+        chef.socialAnimTimer = Math.max(0, chef.socialAnimTimer - dt);
+        if (chef.socialAnimTimer <= 0) chef.socialAnimKind = null;
+      }
       if (chef.emoteTimer > 0) {
         chef.emoteTimer = Math.max(0, chef.emoteTimer - dt);
         if (chef.emoteTimer <= 0) chef.activeEmote = null;
@@ -1293,13 +1317,14 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         const pu = sim.powerUps[pi];
         if (Math.hypot(chef.x - pu.x, chef.z - pu.z) <= 0.78) {
           if (pu.type === 'speed_boots') chef.speedBoostTimer = SPEED_BOOTS_DURATION;
+          else if (pu.type === 'time_freeze') sim.timeFreezeTimer = Math.max(sim.timeFreezeTimer || 0, TIME_FREEZE_DURATION);
           else chef.sharpKnifeTimer = SHARP_KNIFE_DURATION;
           emit('powerup_pickup', { chefId: chef.id, kind: pu.type, x: pu.x, z: pu.z });
           sim.powerUps.splice(pi, 1);
         }
       }
 
-      // Social knockback (lempar teman 0.5 tile) takes priority
+      // Social knockback (lempar teman 1.3 tiles) takes priority
       if (chef.knockbackTimer > 0) {
         chef.knockbackTimer = Math.max(0, chef.knockbackTimer - dt);
         chef.x += chef.knockbackVx * dt;
@@ -1307,6 +1332,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         chef.speed = Math.hypot(chef.knockbackVx, chef.knockbackVz);
         resolveChefCollisions(chef, tiles, cols, rows);
         updateTargetTile(chef);
+        if (chef.knockbackTimer <= 0) chef.knockbackDuration = 0;
         continue;
       }
 
@@ -1540,8 +1566,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
               }
               emit('cook_done', { x: tile.x, z: tile.z, kind: cw.kind });
             }
-          } else if (!sim.isTutorial) {
-            // Only start burning once fully filled and cooked (disabled in Tutorial)
+          } else if (!sim.isTutorial && !frozen) {
+            // Only start burning once fully filled and cooked (paused during Tutorial or Time Freeze)
             if (cw.ingredients.length >= needed) {
               const bTime = getBurnTimeForItem(cw) / cookMult;
               cw.burnTimeTotal = +bTime.toFixed(2);
@@ -1563,7 +1589,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         }
       }
 
-      if (tile.fire > 0) {
+      if (tile.fire > 0 && !frozen) {
         tile.fire = Math.min(1, tile.fire + dt * 0.08);
         tile.fireSpreadTimer -= dt;
         if (tile.fireSpreadTimer <= 0) {
@@ -1786,6 +1812,10 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         socialCooldown: +c.socialCooldown.toFixed(2),
         rootTimer: +c.rootTimer.toFixed(2),
         stunTimer: +c.stunTimer.toFixed(2),
+        knockbackTimer: +c.knockbackTimer.toFixed(2),
+        knockbackDuration: +c.knockbackDuration.toFixed(2),
+        socialAnimKind: c.socialAnimKind,
+        socialAnimTimer: +c.socialAnimTimer.toFixed(2),
         speedBoostTimer: +c.speedBoostTimer.toFixed(2),
         sharpKnifeTimer: +c.sharpKnifeTimer.toFixed(2),
       })),
@@ -1799,6 +1829,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       orderTarget: sim.orderTarget,
       victory: sim.victory,
       durationTotal: sim.durationTotal,
+      timeFreezeTimer: +(sim.timeFreezeTimer || 0).toFixed(2),
       isTutorial: sim.isTutorial,
       tutorialGuide: getTutorialGuide(),
       time: +sim.time.toFixed(2),
@@ -1850,6 +1881,10 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         socialCooldown: +c.socialCooldown.toFixed(2),
         rootTimer: +c.rootTimer.toFixed(2),
         stunTimer: +c.stunTimer.toFixed(2),
+        knockbackTimer: +c.knockbackTimer.toFixed(2),
+        knockbackDuration: +c.knockbackDuration.toFixed(2),
+        socialAnimKind: c.socialAnimKind,
+        socialAnimTimer: +c.socialAnimTimer.toFixed(2),
         speedBoostTimer: +c.speedBoostTimer.toFixed(2),
         sharpKnifeTimer: +c.sharpKnifeTimer.toFixed(2),
       })),
@@ -1898,7 +1933,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     return sim.chefs
       .map(
         (c) =>
-          `${c.chopping ? 1 : 0}${c.washing ? 1 : 0}${c.spraying ? 1 : 0}${c.stunTimer > 0 ? 1 : 0}${c.rootTimer > 0 ? 1 : 0}${c.activeEmote || ''}`
+          `${c.chopping ? 1 : 0}${c.washing ? 1 : 0}${c.spraying ? 1 : 0}${c.stunTimer > 0 ? 1 : 0}${c.rootTimer > 0 ? 1 : 0}${c.knockbackTimer > 0 ? 1 : 0}${c.socialAnimKind || ''}${c.activeEmote || ''}`
       )
       .join('|');
   }

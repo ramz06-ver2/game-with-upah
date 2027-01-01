@@ -522,30 +522,56 @@ console.log('10) Testing Order Target Victory/Defeat, 6 Emotes, Unified 3s Socia
 
   assert.equal(ctrlSoc.triggerSocialAction('p1', 'grab'), true);
   assert.ok(Math.abs(a.socialCooldown - SOCIAL_COOLDOWN) < 0.01);
+  assert.equal(a.socialAnimKind, 'grab', 'Expected attacker grab animation state');
   assert.equal(ctrlSoc.triggerSocialAction('p1', 'bonk'), false, 'Expected unified 3s social cooldown to block other social action');
   assert.ok(b.rootTimer >= 0.6, 'Expected jambak rootTimer 0.65s');
   assert.equal(b.heldItem?.id, 777, 'Target must NOT drop heldItem on grab');
 
   stepFor(ctrlSoc, 3.1);
   assert.equal(ctrlSoc.triggerSocialAction('p1', 'bonk'), true);
+  assert.equal(a.socialAnimKind, 'bonk', 'Expected attacker bonk animation state');
   assert.ok(b.stunTimer >= 0.75, 'Expected bonk stunTimer 0.8s');
   assert.equal(b.heldItem?.id, 777, 'Target must NOT drop heldItem on bonk');
 
   stepFor(ctrlSoc, 3.1);
+  a.x = -2.0; a.z = 0;
+  b.x = -0.9; b.z = 0;
   const bxBefore = b.x;
   assert.equal(ctrlSoc.triggerSocialAction('p1', 'shove'), true);
-  stepFor(ctrlSoc, 0.2);
-  assert.ok(b.x > bxBefore + 0.5, 'Expected shove to move target ~0.5 tile (0.8 units)');
+  assert.equal(a.socialAnimKind, 'shove', 'Expected attacker shove animation state');
+  assert.ok(b.knockbackTimer >= 0.25 && b.knockbackDuration >= 0.25, 'Expected knockback fly duration');
+  stepFor(ctrlSoc, 0.35);
+  assert.ok(b.x > bxBefore + 1.5, `Expected shove ~1.3 tiles (~2.08 units), moved ${(b.x - bxBefore).toFixed(2)}`);
   assert.equal(b.heldItem?.id, 777, 'Target must NOT drop heldItem on shove');
 
-  // Power-up spawn & pickup
+  // Power-up 10s TTL expiry
   const floorIdx = ctrlSoc.sim.tiles.findIndex((t) => t.type === TILE_TYPE.FLOOR);
+  const puExp = ctrlSoc.spawnPowerUp('sharp_knife', floorIdx);
+  assert.equal(puExp.ttl, 10.0, 'Expected power-up TTL to be 10.0s');
+  stepFor(ctrlSoc, 10.2);
+  assert.equal(ctrlSoc.sim.powerUps.some((p) => p.id === puExp.id), false, 'Expected power-up to expire after 10s');
+
+  // Power-up spawn & pickup (speed_boots)
   const pu = ctrlSoc.spawnPowerUp('speed_boots', floorIdx);
   assert.ok(pu, 'Expected power-up spawned');
   a.x = pu.x; a.z = pu.z;
   ctrlSoc.step(0.05);
   assert.ok(a.speedBoostTimer > 7.5, 'Expected speed_boots buff granted on pickup');
-  console.log('   OK (target victory/defeat, emotes, unified 3s social CD, power-ups & 10/9 roster verified)');
+
+  // Rare 0.6s Time Freeze power-up stops shift & order timers while chefs keep moving
+  const puIce = ctrlSoc.spawnPowerUp('time_freeze', floorIdx);
+  assert.ok(puIce, 'Expected time_freeze power-up spawned');
+  a.x = puIce.x; a.z = puIce.z;
+  ctrlSoc.step(0.05);
+  assert.ok(ctrlSoc.sim.timeFreezeTimer >= 0.55, 'Expected 0.6s timeFreezeTimer');
+  const tlBefore = ctrlSoc.sim.timeLeft;
+  const oBefore = ctrlSoc.sim.orders[0]?.timeLeft;
+  stepFor(ctrlSoc, 0.5);
+  assert.equal(ctrlSoc.sim.timeLeft, tlBefore, 'Shift timer must stay frozen during 0.6s freeze');
+  if (oBefore !== undefined) {
+    assert.equal(ctrlSoc.sim.orders[0].timeLeft, oBefore, 'Order timer must stay frozen during 0.6s freeze');
+  }
+  console.log('   OK (1.3-tile throw, grab/shove/bonk anim states, 10s TTL, 0.6s freeze & 10/9 roster verified)');
 }
 
 console.log('\nALL TESTS PASSED!');

@@ -242,15 +242,21 @@ function handleEvents(events) {
       hud.showCustomerBurst(`💢 Kecewa -${ev.penalty}`, '#fb7185');
       hud.addPopup(0, -1.5, `TELAT -${ev.penalty}`, '#fb7185');
     } else if (ev.type === 'powerup_pickup') {
-      const lbl = ev.kind === 'speed_boots' ? '⚡ SEPATU KILAT!' : '🔪 PISAU TAJAM!';
-      hud.addPopup(ev.x, ev.z, lbl, ev.kind === 'speed_boots' ? '#fde047' : '#38bdf8');
+      const lbl =
+        ev.kind === 'speed_boots'
+          ? '⚡ SEPATU KILAT!'
+          : ev.kind === 'time_freeze'
+            ? '❄️ WAKTU BEKU 0,6s!'
+            : '🔪 PISAU TAJAM!';
+      const col = ev.kind === 'speed_boots' ? '#fde047' : ev.kind === 'time_freeze' ? '#bae6fd' : '#38bdf8';
+      hud.addPopup(ev.x, ev.z, lbl, col);
     } else if (ev.type === 'social_grab') {
-      hud.addPopup(ev.x, ev.z, '✋ JAMBAK!', '#fbbf24');
+      fx.burstChop(ev.x, ev.z, '#fb923c');
     } else if (ev.type === 'social_shove') {
-      hud.addPopup(ev.x, ev.z, '💨 LEMPAR!', '#38bdf8');
+      fx.burstDash(ev.x, ev.z);
     } else if (ev.type === 'social_bonk') {
       camShake = Math.max(camShake, 0.22);
-      hud.addPopup(ev.x, ev.z, '💫 BONK!', '#fb7185');
+      fx.burstChop(ev.x, ev.z, '#fde047');
     } else if (ev.type === 'fire_start') {
       camShake = Math.max(camShake, 0.45);
       hud.addPopup(ev.x, ev.z, 'API! 🔥', '#fb923c');
@@ -274,7 +280,8 @@ function handleEvents(events) {
 function createPowerUpMesh(type) {
   const g = new THREE.Group();
   const isBoots = type === 'speed_boots';
-  const mainCol = isBoots ? '#facc15' : '#38bdf8';
+  const isFreeze = type === 'time_freeze';
+  const mainCol = isBoots ? '#facc15' : isFreeze ? '#67e8f9' : '#38bdf8';
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(0.42, 0.56, 28),
     new THREE.MeshBasicMaterial({ color: mainCol, side: THREE.DoubleSide, transparent: true, opacity: 0.85, depthWrite: false })
@@ -291,6 +298,18 @@ function createPowerUpMesh(type) {
     const ankle = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.34, 0.22), new THREE.MeshStandardMaterial({ color: '#fde047', roughness: 0.2, emissive: '#eab308', emissiveIntensity: 0.45 }));
     ankle.position.set(-0.1, 0.18, 0);
     orb.add(sole, ankle);
+  } else if (isFreeze) {
+    const crystalMat = new THREE.MeshStandardMaterial({
+      color: '#bae6fd',
+      roughness: 0.1,
+      metalness: 0.35,
+      emissive: '#06b6d4',
+      emissiveIntensity: 0.65,
+    });
+    const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.28, 0), crystalMat);
+    const bar1 = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.06, 0.06), crystalMat);
+    const bar2 = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.62), crystalMat);
+    orb.add(crystal, bar1, bar2);
   } else {
     const blade = new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.24, 0.04), new THREE.MeshStandardMaterial({ color: '#e0f2fe', metalness: 0.9, roughness: 0.12, emissive: '#0284c7', emissiveIntensity: 0.45 }));
     blade.position.x = 0.1;
@@ -1129,6 +1148,10 @@ function animate(now) {
       view.socialCooldown = c.socialCooldown;
       view.rootTimer = c.rootTimer;
       view.stunTimer = c.stunTimer;
+      view.knockbackTimer = c.knockbackTimer;
+      view.knockbackDuration = c.knockbackDuration;
+      view.socialAnimKind = c.socialAnimKind;
+      view.socialAnimTimer = c.socialAnimTimer;
       view.speedBoostTimer = c.speedBoostTimer;
       view.sharpKnifeTimer = c.sharpKnifeTimer;
 
@@ -1182,6 +1205,8 @@ function animate(now) {
         powerUpMeshes.set(pu.id, mesh);
       }
       mesh.position.set(pu.x, 0, pu.z);
+      // Blink rapidly in final 2.5s before expiring (10s TTL)
+      mesh.visible = pu.ttl > 2.5 || Math.floor(elapsed * 10) % 2 === 0;
       const icon = mesh.getObjectByName('icon');
       if (icon) {
         icon.rotation.y = elapsed * 2.8;

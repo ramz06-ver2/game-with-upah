@@ -302,10 +302,16 @@ export function createAudioSystem() {
         setTimeout(() => tone(1320, 0.18, 'sine', 0.18, x), 80);
         break;
       case 'powerup_pickup':
-        tone(523, 0.09, 'triangle', 0.22, x);
-        setTimeout(() => tone(659, 0.09, 'triangle', 0.22, x), 60);
-        setTimeout(() => tone(784, 0.09, 'triangle', 0.22, x), 120);
-        setTimeout(() => tone(1046, 0.22, 'triangle', 0.26, x), 180);
+        if (ev.kind === 'time_freeze') {
+          tone(1320, 0.24, 'sine', 0.24, x, 1760);
+          setTimeout(() => tone(1976, 0.28, 'sine', 0.2, x, 2489), 65);
+          setTimeout(() => tone(180, 0.28, 'triangle', 0.2, x, 90), 20);
+        } else {
+          tone(523, 0.09, 'triangle', 0.22, x);
+          setTimeout(() => tone(659, 0.09, 'triangle', 0.22, x), 60);
+          setTimeout(() => tone(784, 0.09, 'triangle', 0.22, x), 120);
+          setTimeout(() => tone(1046, 0.22, 'triangle', 0.26, x), 180);
+        }
         break;
       case 'quick_chat':
         playUiSound('quick_chat');
