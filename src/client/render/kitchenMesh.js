@@ -75,12 +75,11 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
   });
   const brassMat = new THREE.MeshStandardMaterial({ color: '#eab308', metalness: 0.88, roughness: 0.22 });
   const chromeMat = new THREE.MeshStandardMaterial({ color: '#e5edf5', metalness: 0.94, roughness: 0.14 });
-  const waterStreamMat = new THREE.MeshPhysicalMaterial({
-    color: '#b8e8ff',
-    roughness: 0.06,
-    transmission: 0.55,
+  const waterStreamMat = new THREE.MeshBasicMaterial({
+    color: '#bde9ff',
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.72,
+    depthWrite: false,
   });
 
   // Helper: adds crisp beveled cabinet with recessed drawer front & brass pull
@@ -424,7 +423,7 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
         innerWell.position.y = 0.82;
         station.add(innerWell);
 
-        // Animated concentric rippling water shader (matching reference screenshot!)
+        // Animated concentric rippling water shader (proper linear colors so ripples stay crisp blue!)
         const waterMat = new THREE.ShaderMaterial({
           uniforms: { uTime: { value: 0 } },
           vertexShader:
@@ -433,16 +432,17 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
             varying vec2 vUv;
             uniform float uTime;
             void main() {
-              vec2 c = vUv - vec2(0.5, 0.55);
+              vec2 c = vUv - vec2(0.5, 0.58);
               float dist = length(c);
-              float ripple = sin(dist * 34.0 - uTime * 5.2) * 0.5 + 0.5;
-              float ring = smoothstep(0.55, 0.95, ripple) * exp(-dist * 2.2);
-              float splash = smoothstep(0.14, 0.0, dist);
-              vec3 deep = vec3(0.24, 0.62, 0.82);
-              vec3 light = vec3(0.68, 0.89, 0.98);
-              vec3 foam = vec3(0.95, 0.99, 1.0);
-              vec3 col = mix(deep, light, 0.45 + 0.35 * (1.0 - dist));
-              col = mix(col, foam, clamp(ring * 0.65 + splash * 0.85, 0.0, 1.0));
+              float ripple = sin(dist * 36.0 - uTime * 5.2) * 0.5 + 0.5;
+              float ring = smoothstep(0.62, 0.96, ripple) * exp(-dist * 1.9);
+              float splash = smoothstep(0.16, 0.0, dist);
+              // Proper linear-space blues (converted to sRGB in AgX pipeline)
+              vec3 deep = vec3(0.035, 0.19, 0.36);
+              vec3 light = vec3(0.11, 0.42, 0.64);
+              vec3 foam = vec3(0.65, 0.86, 0.98);
+              vec3 col = mix(deep, light, 0.35 + 0.55 * (1.0 - clamp(dist * 1.6, 0.0, 1.0)));
+              col = mix(col, foam, clamp(ring * 0.72 + splash * 0.88, 0.0, 1.0));
               gl_FragColor = vec4(col, 1.0);
             }
           `,

@@ -133,7 +133,7 @@ export function makeFloorTileTextures(hexA = '#f5e8d3', hexB = '#d97b54', seed =
   };
 
   // Warm ceramic grout base
-  a.fillStyle = '#b48a6b';
+  a.fillStyle = '#a67f62';
   a.fillRect(0, 0, S, S);
   b.fillStyle = '#202020';
   b.fillRect(0, 0, S, S);
@@ -145,11 +145,15 @@ export function makeFloorTileTextures(hexA = '#f5e8d3', hexB = '#d97b54', seed =
   drawTile(4, half + 4, hexB);
   drawTile(half + 4, half + 4, hexA);
 
-  return {
+  const maps = {
     map: toTex(ac, true),
     bumpMap: toTex(bc, false),
     roughnessMap: toTex(rc, false),
   };
+  maps.map.anisotropy = 16;
+  maps.bumpMap.anisotropy = 16;
+  maps.roughnessMap.anisotropy = 16;
+  return maps;
 }
 
 export function makeSteelTextures(seed = 31) {

@@ -35,24 +35,35 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 let scale = 1.0;
+const getDpr = () => Math.min(window.devicePixelRatio || 1, 2.0);
 const getSize = () => [
-  Math.max(320, Math.round(window.innerWidth * Math.min(window.devicePixelRatio || 1, 1.75) * scale)),
-  Math.max(240, Math.round(window.innerHeight * Math.min(window.devicePixelRatio || 1, 1.75) * scale)),
+  Math.max(640, Math.round(window.innerWidth * getDpr() * scale)),
+  Math.max(360, Math.round(window.innerHeight * getDpr() * scale)),
 ];
 
 const [initW, initH] = getSize();
 renderer.setSize(window.innerWidth, window.innerHeight, false);
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75) * scale);
+renderer.setPixelRatio(getDpr() * scale);
 
 const pipeline = new KitchenPipeline(renderer, initW, initH);
 const scene = new THREE.Scene();
 scene.environment = makeStudioEnv(renderer);
 scene.environmentIntensity = 0.35;
 
-const camera = new THREE.PerspectiveCamera(36, window.innerWidth / window.innerHeight, 0.5, 90);
-const baseCamPos = new THREE.Vector3(0, 17.2, 15.2);
+const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.5, 95);
+const baseCamPos = new THREE.Vector3(0, 18.8, 17.0);
 camera.position.copy(baseCamPos);
-camera.lookAt(0.4, 0.6, 0.4);
+camera.lookAt(0.4, 0.3, 0.2);
+
+function updateCameraFraming() {
+  if (!parsedGrid) return;
+  const aspect = Math.max(0.75, window.innerWidth / Math.max(1, window.innerHeight));
+  // Automatically fit the full kitchen width/height + serving window customers on any aspect ratio
+  const widthZoom = (parsedGrid.cols * 1.6 + 5.2) / (aspect * 16.5);
+  const heightZoom = (parsedGrid.rows * 1.6 + 4.0) / 14.2;
+  const zoom = Math.max(1.0, widthZoom, heightZoom);
+  baseCamPos.set(0.55, 17.8 * zoom, 15.8 * zoom);
+}
 
 // Balanced, rich lighting rig (updated per stage theme)
 const hemiLight = new THREE.HemisphereLight('#ffe8c4', '#4a2e1b', 0.42);
@@ -130,6 +141,7 @@ function loadStageScene(levelId) {
 
   diorama = buildKitchenDiorama(levelDef, parsedGrid);
   scene.add(diorama.group);
+  updateCameraFraming();
 
   // Anchor 3D customer queue right outside the serving window
   customerQueue.clear();
@@ -473,8 +485,9 @@ function syncDynamicItems(snap) {
 function handleResize() {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
+  updateCameraFraming();
   const [w, h] = getSize();
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75) * scale);
+  renderer.setPixelRatio(getDpr() * scale);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   pipeline.resize(w, h);
 }
@@ -498,10 +511,8 @@ function checkPostSupport() {
 }
 checkPostSupport();
 
-// Main loop with auto dynamic resolution scaling
+// Main loop (locked crisp HD resolution — no blurry downscale)
 let lastTime = performance.now();
-let slowAvg = 0;
-let frameCount = 0;
 
 function animate(now) {
   requestAnimationFrame(animate);
@@ -534,7 +545,7 @@ function animate(now) {
     const sx = camShake > 0 ? (Math.random() - 0.5) * camShake * 0.8 : 0;
     const sz = camShake > 0 ? (Math.random() - 0.5) * camShake * 0.8 : 0;
     camera.position.set(baseCamPos.x + sx, baseCamPos.y, baseCamPos.z + sz);
-    camera.lookAt(0, 0.5, 0.5);
+    camera.lookAt(0.55, 0.3, 0.25);
   }
 
   let panicAmt = 0;
@@ -676,17 +687,6 @@ function animate(now) {
 
   fx.update(dt);
   pipeline.render(scene, camera, elapsed, panicAmt);
-
-  // Dynamic resolution scaling (adapted from Master game files)
-  if (++frameCount > 60) {
-    slowAvg = slowAvg * 0.95 + dt * 0.05;
-    if (frameCount > 150 && slowAvg > 1 / 38 && scale > 0.55) {
-      scale *= 0.85;
-      handleResize();
-      frameCount = 0;
-      slowAvg = 0;
-    }
-  }
 }
 
 requestAnimationFrame(animate);
