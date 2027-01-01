@@ -225,7 +225,7 @@ function handleEvents(events) {
   }
 }
 
-function reconcileLocalChef(authChef) {
+function reconcileLocalChef(authChef, allChefs = []) {
   if (!authChef) return;
   if (!predictedLocalChef || predictedLocalChef.id !== authChef.id) {
     predictedLocalChef = {
@@ -240,21 +240,45 @@ function reconcileLocalChef(authChef) {
       dashCooldown: authChef.dashCooldown || 0,
       dashDirX: Math.sin(authChef.rot || 0),
       dashDirZ: Math.cos(authChef.rot || 0),
+      chopping: Boolean(authChef.chopping),
       input: { moveX: 0, moveZ: 0, workHold: false },
     };
     return;
   }
 
+  predictedLocalChef.chopping = Boolean(authChef.chopping);
+  if (authChef.chopping) {
+    // Locked chopping: gently align facing & zero velocity without jarring snap
+    predictedLocalChef.vx = 0;
+    predictedLocalChef.vz = 0;
+    predictedLocalChef.speed = 0;
+    predictedLocalChef.dashTimer = 0;
+    predictedLocalChef.rot = authChef.rot;
+    predictedLocalChef.x += (authChef.x - predictedLocalChef.x) * 0.25;
+    predictedLocalChef.z += (authChef.z - predictedLocalChef.z) * 0.25;
+    return;
+  }
+
+  // Distance-based & collision hysteresis reconciliation (prevents rubber-band loops when bumping!)
+  let minPartnerDist = Infinity;
+  for (const other of allChefs) {
+    if (!other || other.id === authChef.id) continue;
+    const d = Math.hypot(other.x - predictedLocalChef.x, other.z - predictedLocalChef.z);
+    if (d < minPartnerDist) minPartnerDist = d;
+  }
+
+  const nearCollision = minPartnerDist < 1.6 * 1.6;
+  const farApart = minPartnerDist > 3.5 * 1.6;
+  const deadband = nearCollision ? 0.14 : farApart ? 0.16 : 0.08;
+
   const err = Math.hypot(authChef.x - predictedLocalChef.x, authChef.z - predictedLocalChef.z);
   if (err > 1.8) {
-    // Large desync (e.g. respawn/teleport): snap cleanly
     predictedLocalChef.x = authChef.x;
     predictedLocalChef.z = authChef.z;
     predictedLocalChef.vx = authChef.vx || 0;
     predictedLocalChef.vz = authChef.vz || 0;
-  } else if (err >= 0.08) {
-    // Moderate drift: smooth soft correction with zero jarring snap
-    const factor = err > 0.65 ? 0.34 : 0.18;
+  } else if (err >= deadband) {
+    const factor = nearCollision ? 0.15 : farApart ? 0.14 : err > 0.65 ? 0.3 : 0.18;
     predictedLocalChef.x += (authChef.x - predictedLocalChef.x) * factor;
     predictedLocalChef.z += (authChef.z - predictedLocalChef.z) * factor;
   }
@@ -321,7 +345,7 @@ const net = createClientNet({
       if (!target) continue;
       Object.assign(target, pc);
       if (pc.id === myId && net.isGuestOnline()) {
-        reconcileLocalChef(pc);
+        reconcileLocalChef(pc, latestSnapshot.chefs);
       }
     }
   },
@@ -331,7 +355,7 @@ const net = createClientNet({
     const myId = net.getPlayerId();
     if (net.isGuestOnline()) {
       const me = snap.chefs.find((c) => c.id === myId);
-      if (me) reconcileLocalChef(me);
+      if (me) reconcileLocalChef(me, snap.chefs);
     }
     if (snap.gameOver && screenState !== 'gameover') {
       screenState = 'gameover';
@@ -426,8 +450,14 @@ const controls = createControls({
   onAction(action) {
     if (screenState === 'play') {
       audio.unlock();
-      // Instant local dash prediction for Guest!
-      if (action === 'dash' && net.isGuestOnline() && predictedLocalChef && predictedLocalChef.dashCooldown <= 0) {
+      // Instant local dash prediction for Guest (blocked while strictly locked chopping!)
+      if (
+        action === 'dash' &&
+        net.isGuestOnline() &&
+        predictedLocalChef &&
+        !predictedLocalChef.chopping &&
+        predictedLocalChef.dashCooldown <= 0
+      ) {
         predictedLocalChef.dashTimer = DASH_DURATION;
         predictedLocalChef.dashCooldown = DASH_COOLDOWN;
         predictedLocalChef.dashDirX = Math.sin(predictedLocalChef.rot);
@@ -556,9 +586,11 @@ function animate(now) {
     if (net.getMode() === 'solo') {
       net.stepSolo(dt);
     } else if (net.isGuestOnline() && predictedLocalChef && parsedGrid) {
-      // 60 FPS Client-Side Prediction using the exact shared kitchen physics & collision!
-      predictedLocalChef.input = input;
-      stepChefMotion(predictedLocalChef, dt, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows);
+      // 60 FPS Client-Side Prediction (paused automatically during Strict Chopping Lock!)
+      if (!predictedLocalChef.chopping) {
+        predictedLocalChef.input = input;
+        stepChefMotion(predictedLocalChef, dt, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows);
+      }
     }
   }
 

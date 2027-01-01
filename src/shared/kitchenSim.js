@@ -18,6 +18,7 @@ export const MOVE_SPEED = 5.4;
 export const DASH_SPEED = 14.5;
 export const DASH_DURATION = 0.16;
 export const DASH_COOLDOWN = 1.05;
+export const ACTION_COOLDOWN = 0.18;
 const WASH_TIME = 1.75;
 const MAX_ORDERS = 5;
 const PLATE_RETURN_DELAY = 5.2;
@@ -215,11 +216,13 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       speed: 0,
       dashTimer: 0,
       dashCooldown: 0,
+      actionCooldown: 0,
       dashDirX: 0,
       dashDirZ: 1,
       heldItem: null,
       targetTileIndex: -1,
       chopping: false,
+      choppingTileIndex: -1,
       washing: false,
       spraying: false,
       chopTickTimer: 0,
@@ -401,12 +404,14 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
 
   function handleInteract(chef) {
     if (sim.gameOver || sim.paused) return;
-    chef.chopping = false;
+    // Strict Chopping Lock + 180ms Action Cooldown to prevent spam/double-swap loops
+    if (chef.chopping || chef.choppingTileIndex >= 0 || chef.actionCooldown > 0) return;
     chef.washing = false;
     updateTargetTile(chef);
 
     const tile = chef.targetTileIndex >= 0 ? tiles[chef.targetTileIndex] : null;
     const held = chef.heldItem;
+    chef.actionCooldown = ACTION_COOLDOWN;
 
     // 1. Check floor pickup if empty-handed and no item on targeted station
     if (!held && (!tile || (!tile.item && tile.type !== TILE_TYPE.CRATE))) {
@@ -606,8 +611,10 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
 
   function handleThrow(chef) {
     if (sim.gameOver || sim.paused) return;
+    if (chef.chopping || chef.choppingTileIndex >= 0 || chef.actionCooldown > 0) return;
     if (!chef.heldItem) return;
     if (chef.heldItem.kind !== 'ingredient') return; // Only throw ingredients like Overcooked 2!
+    chef.actionCooldown = ACTION_COOLDOWN;
 
     const fx = Math.sin(chef.rot);
     const fz = Math.cos(chef.rot);
@@ -629,15 +636,30 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     emit('throw', { x: chef.x, z: chef.z, chefId: chef.id });
   }
 
+  function startChoppingLock(chef, tileIdx) {
+    const tile = tiles[tileIdx];
+    if (!tile) return;
+    chef.chopping = true;
+    chef.choppingTileIndex = tileIdx;
+    chef.targetTileIndex = tileIdx;
+    chef.vx = 0;
+    chef.vz = 0;
+    chef.speed = 0;
+    chef.dashTimer = 0;
+    chef.rot = Math.atan2(tile.x - chef.x, tile.z - chef.z);
+    chef.chopTickTimer = 0;
+  }
+
   function handleWorkPress(chef) {
     if (sim.gameOver || sim.paused) return;
+    if (chef.chopping || chef.choppingTileIndex >= 0) return;
     updateTargetTile(chef);
     const tile = chef.targetTileIndex >= 0 ? tiles[chef.targetTileIndex] : null;
 
     // If holding extinguisher -> spraying happens while held
     if (chef.heldItem && chef.heldItem.kind === 'extinguisher') return;
 
-    // If facing choppable item on chopping board -> chopping happens while held
+    // Strict Chopping Lock: pressing E on a raw choppable item starts locked auto-chop until complete!
     if (
       !chef.heldItem &&
       tile &&
@@ -647,6 +669,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       tile.item.state === 'raw' &&
       INGREDIENTS[tile.item.type]?.choppable
     ) {
+      startChoppingLock(chef, chef.targetTileIndex);
       return;
     }
 
@@ -670,6 +693,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
 
   function handleDash(chef) {
     if (sim.gameOver || sim.paused) return;
+    if (chef.chopping || chef.choppingTileIndex >= 0) return;
     if (chef.dashCooldown > 0) return;
     chef.dashTimer = DASH_DURATION;
     chef.dashCooldown = DASH_COOLDOWN;
@@ -844,14 +868,55 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       }
     }
 
-    // 4. Chefs movement, dash, chopping, washing, fire extinguishing
+    // 4. Chefs movement, strict chopping lock, dash, washing, fire extinguishing
     for (const chef of sim.chefs) {
       chef.actionAnim = Math.max(0, chef.actionAnim - dt * 5);
       chef.throwAnim = Math.max(0, chef.throwAnim - dt * 4);
-      chef.chopping = false;
+      chef.actionCooldown = Math.max(0, chef.actionCooldown - dt);
       chef.washing = false;
       chef.spraying = false;
 
+      // Strict Chopping Lock: chef stays completely locked at board until ingredient finishes chopping!
+      if (chef.choppingTileIndex >= 0) {
+        const cTile = tiles[chef.choppingTileIndex];
+        if (
+          cTile &&
+          cTile.type === TILE_TYPE.CHOPPING &&
+          cTile.item &&
+          cTile.item.kind === 'ingredient' &&
+          cTile.item.state === 'raw' &&
+          INGREDIENTS[cTile.item.type]?.choppable
+        ) {
+          chef.chopping = true;
+          chef.targetTileIndex = chef.choppingTileIndex;
+          chef.vx = 0;
+          chef.vz = 0;
+          chef.speed = 0;
+          chef.dashTimer = 0;
+          chef.dashCooldown = Math.max(0, chef.dashCooldown - dt);
+          chef.rot = Math.atan2(cTile.x - chef.x, cTile.z - chef.z);
+
+          const def = INGREDIENTS[cTile.item.type];
+          cTile.item.chopProgress = Math.min(1, cTile.item.chopProgress + dt / def.chopTime);
+          chef.chopTickTimer -= dt;
+          if (chef.chopTickTimer <= 0) {
+            chef.chopTickTimer = 0.22;
+            emit('chop_hit', { x: cTile.x, z: cTile.z, ingredient: cTile.item.type });
+          }
+          if (cTile.item.chopProgress >= 1) {
+            cTile.item.state = 'chopped';
+            chef.chopping = false;
+            chef.choppingTileIndex = -1;
+            emit('chop_done', { x: cTile.x, z: cTile.z, ingredient: cTile.item.type });
+          }
+          continue;
+        } else {
+          chef.chopping = false;
+          chef.choppingTileIndex = -1;
+        }
+      }
+
+      chef.chopping = false;
       stepChefMotion(chef, dt, tiles, cols, rows);
       updateTargetTile(chef);
 
@@ -879,6 +944,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
             }
           }
         } else if (
+          !chef.heldItem &&
           tile &&
           tile.type === TILE_TYPE.CHOPPING &&
           tile.item &&
@@ -886,18 +952,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           tile.item.state === 'raw' &&
           INGREDIENTS[tile.item.type]?.choppable
         ) {
-          chef.chopping = true;
-          const def = INGREDIENTS[tile.item.type];
-          tile.item.chopProgress = Math.min(1, tile.item.chopProgress + dt / def.chopTime);
-          chef.chopTickTimer -= dt;
-          if (chef.chopTickTimer <= 0) {
-            chef.chopTickTimer = 0.24;
-            emit('chop_hit', { x: tile.x, z: tile.z, ingredient: tile.item.type });
-          }
-          if (tile.item.chopProgress >= 1) {
-            tile.item.state = 'chopped';
-            emit('chop_done', { x: tile.x, z: tile.z, ingredient: tile.item.type });
-          }
+          startChoppingLock(chef, chef.targetTileIndex);
         } else if (tile && tile.type === TILE_TYPE.SINK && tile.item && tile.item.kind === 'plate' && tile.item.dirty) {
           chef.washing = true;
           tile.item.washProgress = Math.min(1, tile.item.washProgress + dt / WASH_TIME);
@@ -915,25 +970,40 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       }
     }
 
-    // Gentle chef-to-chef separation so players can playfully bump each other
+    // Distance-based chef-to-chef separation (skip far chefs > 3.5 tiles & keep locked chopping chefs immovable!)
+    const skipDistSq = (TILE * 3.5) * (TILE * 3.5);
+    const minDist = CHEF_RADIUS * 1.85;
     for (let i = 0; i < sim.chefs.length; i++) {
       for (let j = i + 1; j < sim.chefs.length; j++) {
         const a = sim.chefs[i];
         const b = sim.chefs[j];
+        if (a.chopping && b.chopping) continue;
         const dx = b.x - a.x;
         const dz = b.z - a.z;
-        const d = Math.hypot(dx, dz);
-        const minDist = CHEF_RADIUS * 1.85;
-        if (d < minDist && d > 1e-4) {
-          const push = (minDist - d) * 0.5;
+        const distSq = dx * dx + dz * dz;
+        if (distSq > skipDistSq) continue;
+        if (distSq < minDist * minDist && distSq > 1e-8) {
+          const d = Math.sqrt(distSq);
+          const overlap = minDist - d;
           const nx = dx / d;
           const nz = dz / d;
-          a.x -= nx * push;
-          a.z -= nz * push;
-          b.x += nx * push;
-          b.z += nz * push;
-          resolveCollisions(a);
-          resolveCollisions(b);
+          if (a.chopping) {
+            b.x += nx * overlap;
+            b.z += nz * overlap;
+            resolveCollisions(b);
+          } else if (b.chopping) {
+            a.x -= nx * overlap;
+            a.z -= nz * overlap;
+            resolveCollisions(a);
+          } else {
+            const push = overlap * 0.5;
+            a.x -= nx * push;
+            a.z -= nz * push;
+            b.x += nx * push;
+            b.z += nz * push;
+            resolveCollisions(a);
+            resolveCollisions(b);
+          }
         }
       }
     }
@@ -1269,6 +1339,14 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     };
   }
 
+  function hasActivePoseMotion() {
+    return sim.chefs.some((c) => !c.chopping && (c.speed >= 0.05 || c.dashTimer > 0));
+  }
+
+  function getPoseActionSig() {
+    return sim.chefs.map((c) => `${c.chopping ? 1 : 0}${c.washing ? 1 : 0}${c.spraying ? 1 : 0}`).join('|');
+  }
+
   return {
     sim,
     step,
@@ -1276,6 +1354,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     triggerAction,
     getSnapshot,
     getPosePacket,
+    hasActivePoseMotion,
+    getPoseActionSig,
     drainEvents,
     getStarRating,
   };

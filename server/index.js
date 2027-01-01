@@ -139,9 +139,18 @@ function startMatch(room) {
     }
   }, 1000 / 60);
 
-  // Lean ~22 Hz (45 ms) pose updates for smooth motion
+  // Idle Pose Throttling: 45 ms (~22 Hz) while moving/changing action, 260 ms (~3.8 Hz) when idle/locked chopping
+  let lastPoseSentAt = 0;
+  let lastPoseActionSig = '';
   room.poseTimer = setInterval(() => {
     if (!room.simInstance) return;
+    const now = Date.now();
+    const active = room.simInstance.hasActivePoseMotion();
+    const sig = room.simInstance.getPoseActionSig();
+    const minInterval = active || sig !== lastPoseActionSig ? 45 : 260;
+    if (now - lastPoseSentAt < minInterval) return;
+    lastPoseSentAt = now;
+    lastPoseActionSig = sig;
     broadcast(room, { type: 'pose', pose: room.simInstance.getPosePacket() });
   }, 45);
 

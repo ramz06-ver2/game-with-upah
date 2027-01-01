@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { createKitchenSim } from '../src/shared/kitchenSim.js';
+import { INGREDIENTS, RECIPES } from '../src/shared/recipes.js';
 import { TILE_TYPE } from '../src/shared/levels.js';
 
 function faceTile(sim, chef, tile) {
@@ -50,21 +51,23 @@ console.log('1) Testing full soup recipe, serving, combo, dirty plate return & w
     ctrl.triggerAction('p1', 'interact');
     assert.equal(chef.heldItem?.type, 'tomato');
     assert.equal(chef.heldItem?.state, 'raw');
+    stepFor(ctrl, 0.25);
 
-    // Place on chopping board & chop
+    // Place on chopping board & start locked chop (completes automatically!)
     faceTile(sim, chef, chopBoard);
     ctrl.triggerAction('p1', 'interact');
     assert.equal(chef.heldItem, null);
-    ctrl.setInput('p1', { moveX: 0, moveZ: 0, workHold: true });
-    stepFor(ctrl, 2.2);
-    ctrl.setInput('p1', { moveX: 0, moveZ: 0, workHold: false });
+    ctrl.triggerAction('p1', 'work');
+    stepFor(ctrl, 1.55);
     assert.equal(chopBoard.item?.state, 'chopped');
 
     // Pick chopped tomato & add to pot
     ctrl.triggerAction('p1', 'interact');
+    stepFor(ctrl, 0.25);
     faceTile(sim, chef, stovePot);
     ctrl.triggerAction('p1', 'interact');
     assert.equal(stovePot.item.ingredients.length, k + 1);
+    stepFor(ctrl, 0.25);
   }
 
   // Wait for soup to finish cooking
@@ -75,11 +78,13 @@ console.log('1) Testing full soup recipe, serving, combo, dirty plate return & w
   faceTile(sim, chef, plateTile);
   ctrl.triggerAction('p1', 'interact');
   assert.equal(chef.heldItem?.kind, 'plate');
+  stepFor(ctrl, 0.25);
 
   faceTile(sim, chef, stovePot);
   ctrl.triggerAction('p1', 'interact');
   assert.equal(chef.heldItem.contents.length, 3);
   assert.equal(stovePot.item.ingredients.length, 0);
+  stepFor(ctrl, 0.25);
 
   faceTile(sim, chef, serving);
   ctrl.triggerAction('p1', 'interact');
@@ -96,6 +101,7 @@ console.log('1) Testing full soup recipe, serving, combo, dirty plate return & w
   // Wash dirty plate in sink
   faceTile(sim, chef, retTile);
   ctrl.triggerAction('p1', 'interact');
+  stepFor(ctrl, 0.25);
   faceTile(sim, chef, sink);
   ctrl.triggerAction('p1', 'interact');
   ctrl.setInput('p1', { moveX: 0, moveZ: 0, workHold: true });
@@ -255,6 +261,7 @@ console.log('5) Testing Tutorial Mode (1 of each recipe completes level) & lean 
     chef.heldItem = { id: 500 + i, kind: 'plate', dirty: false, washProgress: 1, contents: dishPlates[i] };
     faceTile(sim, chef, serving);
     ctrl.triggerAction('p1', 'interact');
+    stepFor(ctrl, 0.25);
   }
   assert.equal(sim.gameOver, true, 'Expected tutorial level to complete after 1 of each recipe');
   assert.equal(ctrl.getStarRating(), 3);
@@ -289,6 +296,7 @@ console.log('6) Testing Dual Serving Windows (left & right) on Burger Express...
   ctrl.triggerAction('p1', 'interact');
   assert.equal(sim.servedCount, 1);
   assert.equal(sim.combo, 1);
+  stepFor(ctrl, 0.25);
 
   // Serve 2nd burger on RIGHT serving window
   chef.heldItem = {
@@ -307,6 +315,63 @@ console.log('6) Testing Dual Serving Windows (left & right) on Burger Express...
   assert.equal(sim.combo, 2);
   assert.ok(sim.score >= 140, `Expected score >= 140 after 2 burgers, got ${sim.score}`);
   console.log(`   OK (left & right serving windows synced: served=${sim.servedCount}, combo=x${sim.combo}, score=${sim.score})`);
+}
+
+console.log('7) Testing Strict Chopping Lock, 25% faster chop, +20s orders, 180ms cooldown & idle pose...');
+{
+  // Verify +20s recipe timeLimits & -25% chopTimes
+  assert.equal(INGREDIENTS.tomato.chopTime, 1.4);
+  assert.equal(INGREDIENTS.lettuce.chopTime, 1.25);
+  assert.equal(RECIPES.tomato_soup.timeLimit, 85);
+  assert.equal(RECIPES.garden_salad.timeLimit, 75);
+  assert.equal(RECIPES.deluxe_burger.timeLimit, 105);
+
+  const ctrl = createKitchenSim('bistro_sunlit', [
+    { id: 'p1', name: 'Chopper', color: '#ff0000' },
+    { id: 'p2', name: 'Bumper', color: '#0000ff' },
+  ]);
+  const { sim } = ctrl;
+  const c1 = sim.chefs[0];
+  const c2 = sim.chefs[1];
+  const crate = sim.tiles.find((t) => t.type === TILE_TYPE.CRATE && t.ingredient === 'tomato');
+  const board = sim.tiles.find((t) => t.type === TILE_TYPE.CHOPPING);
+
+  // Action cooldown 180ms prevents immediate double-spam
+  faceTile(sim, c1, crate);
+  ctrl.triggerAction('p1', 'interact');
+  assert.equal(c1.heldItem?.type, 'tomato');
+  faceTile(sim, c1, board);
+  ctrl.triggerAction('p1', 'interact'); // within 0ms -> blocked by 180ms cooldown!
+  assert.equal(c1.heldItem?.type, 'tomato', 'Expected 180ms cooldown to block instant double-interact');
+
+  stepFor(ctrl, 0.22);
+  ctrl.triggerAction('p1', 'interact'); // now succeeds!
+  assert.equal(c1.heldItem, null);
+  assert.equal(board.item?.type, 'tomato');
+
+  // Start strict locked chop via single press of E
+  ctrl.triggerAction('p1', 'work');
+  assert.equal(c1.chopping, true);
+  assert.equal(ctrl.hasActivePoseMotion(), false, 'Idle pose throttling should treat locked-chopping as idle');
+
+  const lockedX = c1.x;
+  const lockedZ = c1.z;
+  // Try moving, dashing, interacting, AND colliding with partner c2 while chopping!
+  ctrl.setInput('p1', { moveX: 1, moveZ: 1, workHold: false });
+  ctrl.triggerAction('p1', 'dash');
+  ctrl.triggerAction('p1', 'interact');
+  c2.x = c1.x + 0.3;
+  c2.z = c1.z;
+  stepFor(ctrl, 0.5);
+  assert.equal(c1.chopping, true, 'Chef must remain locked chopping until done');
+  assert.equal(c1.x, lockedX, 'Locked chopping chef must not move or be pushed by partner');
+  assert.equal(c1.z, lockedZ, 'Locked chopping chef must not move or be pushed by partner');
+
+  // Wait remaining ~1.0s -> auto-completes and unlocks!
+  stepFor(ctrl, 1.1);
+  assert.equal(board.item?.state, 'chopped');
+  assert.equal(c1.chopping, false, 'Chef must unlock once chopping completes');
+  console.log('   OK (Strict Chopping Lock, 180ms cooldown, +20s timeLimit & idle throttle verified)');
 }
 
 console.log('\nALL TESTS PASSED!');

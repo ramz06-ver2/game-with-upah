@@ -479,9 +479,18 @@ export function createClientNet(callbacks) {
       }
     }, 1000 / 60);
 
-    // Lean ~22 Hz (45 ms) pose packet (sent via WebRTC UDP-like 'fast' channel, or WSS fallback)
+    // Idle Pose Throttling: 45 ms (~22 Hz) while moving/changing action, 260 ms (~3.8 Hz) when all chefs idle or locked chopping!
+    let lastPoseSentAt = 0;
+    let lastPoseActionSig = '';
     hostPoseTimer = setInterval(() => {
       if (!hostSim) return;
+      const now = performance.now();
+      const active = hostSim.hasActivePoseMotion();
+      const sig = hostSim.getPoseActionSig();
+      const minInterval = active || sig !== lastPoseActionSig ? 45 : 260;
+      if (now - lastPoseSentAt < minInterval) return;
+      lastPoseSentAt = now;
+      lastPoseActionSig = sig;
       hostSendToGuests('pose', { pose: hostSim.getPosePacket() }, 'fast');
     }, 45);
 
