@@ -465,6 +465,7 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
         stream.position.set(0, 1.18, -0.2);
         station.add(basePlate, riser, arch, stream);
       } else if (t.type === TILE_TYPE.SERVING) {
+        const isLeftSide = t.col === 0;
         const body = new THREE.Mesh(
           new THREE.BoxGeometry(TILE * 0.96, 0.9, TILE * 0.96),
           new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.55 })
@@ -480,19 +481,23 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
           roughness: 0.65,
         });
         cMat.map.needsUpdate = true;
+        if (isLeftSide) {
+          cMat.map.repeat.set(-1, 1);
+          cMat.map.offset.x = 1;
+        }
         const belt = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.14, TILE * 0.96), cMat);
         belt.position.y = 0.97;
         belt.receiveShadow = true;
         station.add(belt);
-        conveyorMats.push({ mat: cMat, dir: 1 });
+        conveyorMats.push({ mat: cMat, dir: isLeftSide ? -1 : 1 });
 
-        // Festive striped awning overhead
+        // Festive striped awning overhead (angled symmetrically outward toward customers)
         const awning = new THREE.Mesh(
           new THREE.BoxGeometry(TILE * 1.1, 0.18, TILE * 1.1),
           new THREE.MeshStandardMaterial({ map: awningTex.map, roughness: 0.5 })
         );
         awning.position.set(0, 2.05, 0);
-        awning.rotation.z = -0.18;
+        awning.rotation.z = isLeftSide ? 0.18 : -0.18;
         awning.castShadow = true;
         station.add(awning);
 
@@ -501,15 +506,15 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
           new THREE.SphereGeometry(0.14, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.5),
           brassMat
         );
-        bell.position.set(0.32, 1.04, 0.42);
+        bell.position.set(isLeftSide ? -0.32 : 0.32, 1.04, 0.42);
         station.add(bell);
 
-        // Subtle glowing beacon strip
+        // Subtle glowing beacon strip facing inside the kitchen
         const beacon = new THREE.Mesh(
           new THREE.BoxGeometry(0.1, 0.12, TILE * 0.9),
           new THREE.MeshBasicMaterial({ color: new THREE.Color(1.4, 2.8, 1.2) })
         );
-        beacon.position.set(-TILE * 0.44, 1.05, 0);
+        beacon.position.set(isLeftSide ? TILE * 0.44 : -TILE * 0.44, 1.05, 0);
         station.add(beacon);
       } else if (t.type === TILE_TYPE.TRASH) {
         const body = new THREE.Mesh(

@@ -139,11 +139,11 @@ function startMatch(room) {
     }
   }, 1000 / 60);
 
-  // Lean 26 Hz pose updates for smooth motion
+  // Lean ~22 Hz (45 ms) pose updates for smooth motion
   room.poseTimer = setInterval(() => {
     if (!room.simInstance) return;
     broadcast(room, { type: 'pose', pose: room.simInstance.getPosePacket() });
-  }, 38);
+  }, 45);
 
   // Full kitchen state sync at 4 Hz (plus immediate broadcast on events above)
   room.snapTimer = setInterval(() => {

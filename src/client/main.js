@@ -34,16 +34,17 @@ renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
-let scale = 1.0;
-const getDpr = () => Math.min(window.devicePixelRatio || 1, 2.0);
+let qualityMode = localStorage.getItem('bistro_quality') === 'lite' ? 'lite' : 'hd';
+let hasDualServing = false;
+const getDpr = () => Math.min(window.devicePixelRatio || 1, qualityMode === 'lite' ? 1.0 : 2.0);
 const getSize = () => [
-  Math.max(640, Math.round(window.innerWidth * getDpr() * scale)),
-  Math.max(360, Math.round(window.innerHeight * getDpr() * scale)),
+  Math.max(640, Math.round(window.innerWidth * getDpr())),
+  Math.max(360, Math.round(window.innerHeight * getDpr())),
 ];
 
 const [initW, initH] = getSize();
 renderer.setSize(window.innerWidth, window.innerHeight, false);
-renderer.setPixelRatio(getDpr() * scale);
+renderer.setPixelRatio(getDpr());
 
 const pipeline = new KitchenPipeline(renderer, initW, initH);
 const scene = new THREE.Scene();
@@ -52,17 +53,21 @@ scene.environmentIntensity = 0.35;
 
 const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.5, 95);
 const baseCamPos = new THREE.Vector3(0, 18.8, 17.0);
+const baseCamLook = new THREE.Vector3(0, 0.3, 0.25);
 camera.position.copy(baseCamPos);
-camera.lookAt(0.4, 0.3, 0.2);
+camera.lookAt(baseCamLook);
 
 function updateCameraFraming() {
   if (!parsedGrid) return;
   const aspect = Math.max(0.75, window.innerWidth / Math.max(1, window.innerHeight));
-  // Automatically fit the full kitchen width/height + serving window customers on any aspect ratio
-  const widthZoom = (parsedGrid.cols * 1.6 + 5.2) / (aspect * 16.5);
+  // Expand width margin cleanly when stage has dual (left + right) serving windows with 3D customers
+  const sideMargin = hasDualServing ? 7.6 : 5.2;
+  const widthZoom = (parsedGrid.cols * 1.6 + sideMargin) / (aspect * 16.5);
   const heightZoom = (parsedGrid.rows * 1.6 + 4.0) / 14.2;
   const zoom = Math.max(1.0, widthZoom, heightZoom);
-  baseCamPos.set(0.55, 17.8 * zoom, 15.8 * zoom);
+  const centerX = hasDualServing ? 0 : 0.55;
+  baseCamPos.set(centerX, 17.8 * zoom, 15.8 * zoom);
+  baseCamLook.set(centerX, 0.3, 0.25);
 }
 
 // Balanced, rich lighting rig (updated per stage theme)
@@ -70,7 +75,8 @@ const hemiLight = new THREE.HemisphereLight('#ffe8c4', '#4a2e1b', 0.42);
 const sunLight = new THREE.DirectionalLight('#ffdfaa', 1.55);
 sunLight.position.set(10, 19, 10);
 sunLight.castShadow = true;
-sunLight.shadow.mapSize.set(2048, 2048);
+const initShadowRes = qualityMode === 'lite' ? 1024 : 2048;
+sunLight.shadow.mapSize.set(initShadowRes, initShadowRes);
 sunLight.shadow.camera.near = 2;
 sunLight.shadow.camera.far = 48;
 const sBound = 15;
@@ -139,16 +145,23 @@ function loadStageScene(levelId) {
   fillLight.color.set(th.fillColor);
   fillLight.intensity = th.fillIntensity;
 
+  // Anchor 3D customer queue outside ALL serving windows (supports single or dual left+right windows!)
+  customerQueue.clear();
+  const serveTiles = parsedGrid.tiles.filter((t) => t.type === TILE_TYPE.SERVING);
+  hasDualServing = serveTiles.length > 1;
+  if (serveTiles.length > 0) {
+    customerQueue.setServingAnchors(
+      serveTiles.map((st) => ({
+        x: st.x,
+        z: st.z,
+        side: st.col === 0 ? -1 : 1,
+      }))
+    );
+  }
+
   diorama = buildKitchenDiorama(levelDef, parsedGrid);
   scene.add(diorama.group);
   updateCameraFraming();
-
-  // Anchor 3D customer queue right outside the serving window
-  customerQueue.clear();
-  const serveTile = parsedGrid.tiles.find((t) => t.type === TILE_TYPE.SERVING);
-  if (serveTile) {
-    customerQueue.setServingAnchor(serveTile.x, serveTile.z);
-  }
 
   // Place 4 HD preview chefs in menu backdrop (starting with player's chosen style!)
   const orderedStyles = [chosenChefStyle, ...CHEF_IDS.filter((id) => id !== chosenChefStyle)];
@@ -386,6 +399,23 @@ const hud = createHud(uiRoot, {
   onSwitchChef() {
     net.switchSoloChef();
   },
+  onToggleQuality() {
+    qualityMode = qualityMode === 'hd' ? 'lite' : 'hd';
+    try {
+      localStorage.setItem('bistro_quality', qualityMode);
+    } catch {
+      // ignore
+    }
+    const sRes = qualityMode === 'lite' ? 1024 : 2048;
+    sunLight.shadow.mapSize.set(sRes, sRes);
+    if (sunLight.shadow.map) {
+      sunLight.shadow.map.dispose();
+      sunLight.shadow.map = null;
+    }
+    handleResize();
+    return qualityMode;
+  },
+  getQuality: () => qualityMode,
   onToggleMute: () => audio.toggleMute(),
   isMuted: () => audio.isMuted(),
 });
@@ -487,7 +517,7 @@ function handleResize() {
   camera.updateProjectionMatrix();
   updateCameraFraming();
   const [w, h] = getSize();
-  renderer.setPixelRatio(getDpr() * scale);
+  renderer.setPixelRatio(getDpr());
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   pipeline.resize(w, h);
 }
@@ -545,7 +575,7 @@ function animate(now) {
     const sx = camShake > 0 ? (Math.random() - 0.5) * camShake * 0.8 : 0;
     const sz = camShake > 0 ? (Math.random() - 0.5) * camShake * 0.8 : 0;
     camera.position.set(baseCamPos.x + sx, baseCamPos.y, baseCamPos.z + sz);
-    camera.lookAt(0.55, 0.3, 0.25);
+    camera.lookAt(baseCamLook);
   }
 
   let panicAmt = 0;

@@ -1,9 +1,9 @@
-// 5 HD 3D Queuing Customers waiting outside the serving window with live facial expressions
+// 5 HD 3D Queuing Customers waiting outside single or dual (left & right) serving windows
 import * as THREE from 'three';
 import { CUSTOMER_IDS, applyExpression, buildCharacterModel } from './characters.js';
 import { getMoodFromRatio } from '../ui/customers.js';
 
-function makeCustomerActor(orderId) {
+function makeCustomerActor(orderId, side = 1) {
   const root = new THREE.Group();
   const bodyPivot = new THREE.Group();
   root.add(bodyPivot);
@@ -23,8 +23,8 @@ function makeCustomerActor(orderId) {
   shadow.position.y = 0.03;
   root.add(shadow);
 
-  // Face left toward serving window (-X)
-  root.rotation.y = -Math.PI / 2;
+  // Face inward toward the serving window (right side faces -X, left side faces +X)
+  root.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2;
 
   return {
     root,
@@ -39,12 +39,18 @@ export function createCustomerQueue(scene) {
   const container = new THREE.Group();
   scene.add(container);
 
-  let anchorPos = new THREE.Vector3(10.5, 0, 1.6);
+  let anchors = [{ x: 10.5, z: 1.6, side: 1 }];
   const actors = new Map();
   let celebrateQueue = [];
 
-  function setServingAnchor(x, z) {
-    anchorPos.set(x, 0, z);
+  function setServingAnchors(list) {
+    if (Array.isArray(list) && list.length > 0) {
+      anchors = list.map((a) => ({ x: a.x, z: a.z, side: a.side < 0 ? -1 : 1 }));
+    }
+  }
+
+  function setServingAnchor(x, z, side = 1) {
+    setServingAnchors([{ x, z, side }]);
   }
 
   function triggerServe(orderId) {
@@ -65,7 +71,8 @@ export function createCustomerQueue(scene) {
   }
 
   function sync(orders, dt, time) {
-    const visibleOrders = (orders || []).slice(0, 3);
+    const maxVisible = anchors.length > 1 ? 4 : 3;
+    const visibleOrders = (orders || []).slice(0, maxVisible);
     const liveIds = new Set(visibleOrders.map((o) => o.id));
 
     for (const [id, rec] of actors.entries()) {
@@ -78,16 +85,25 @@ export function createCustomerQueue(scene) {
     const activeBubbleAnchors = [];
 
     visibleOrders.forEach((o, slotIdx) => {
+      const anchorIdx = slotIdx % anchors.length;
+      const laneIdx = Math.floor(slotIdx / anchors.length);
+      const anchor = anchors[anchorIdx];
+      const side = anchor.side;
+
+      const tx = anchor.x + side * (1.85 + laneIdx * 1.45);
+      const tz = anchor.z + (laneIdx === 0 ? 0 : laneIdx === 1 ? -0.65 : 0.68);
+
       let rec = actors.get(o.id);
-      const tx = anchorPos.x + 1.9 + slotIdx * 1.55;
-      const tz = anchorPos.z + (slotIdx === 0 ? 0 : slotIdx === 1 ? -0.65 : 0.68);
       if (!rec) {
-        const actor = makeCustomerActor(o.id);
-        actor.root.position.set(tx + 2.2, 0, tz);
+        const actor = makeCustomerActor(o.id, side);
+        actor.root.position.set(tx + side * 2.2, 0, tz);
         container.add(actor.root);
-        rec = { orderId: o.id, actor, x: tx + 2.2, z: tz, mood: 'happy', kind: o.kind };
+        rec = { orderId: o.id, actor, x: tx + side * 2.2, z: tz, side, mood: 'happy', kind: o.kind };
         actors.set(o.id, rec);
       }
+
+      rec.side = side;
+      rec.actor.root.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2;
 
       const ratio = Math.max(0, Math.min(1, o.timeLeft / o.timeLimit));
       rec.mood = getMoodFromRatio(ratio);
@@ -95,7 +111,6 @@ export function createCustomerQueue(scene) {
       rec.z += (tz - rec.z) * Math.min(1, dt * 6);
       rec.actor.root.position.set(rec.x, 0, rec.z);
 
-      // Map mood directly to 3D face expressions (happy / hungry / angry)
       const expr = rec.mood === 'angry' ? 'angry' : rec.mood === 'impatient' ? 'hungry' : 'happy';
       applyExpression(rec.actor.model, expr);
 
@@ -138,7 +153,7 @@ export function createCustomerQueue(scene) {
       });
     });
 
-    // Joyful departing jump when served!
+    // Joyful departing jump outward from whichever side served them!
     for (let i = celebrateQueue.length - 1; i >= 0; i--) {
       const rec = celebrateQueue[i];
       rec.celebrateTimer -= dt;
@@ -148,7 +163,7 @@ export function createCustomerQueue(scene) {
         continue;
       }
       const p = 1 - rec.celebrateTimer / 0.78;
-      rec.actor.root.position.x += dt * 2.2;
+      rec.actor.root.position.x += dt * 2.2 * (rec.side || 1);
       rec.actor.bodyPivot.position.y = Math.sin(p * Math.PI) * 1.25;
       rec.actor.rig.leftArm.rotation.x = -2.6;
       rec.actor.rig.rightArm.rotation.x = -2.6;
@@ -158,5 +173,5 @@ export function createCustomerQueue(scene) {
     return activeBubbleAnchors;
   }
 
-  return { setServingAnchor, triggerServe, clear, sync };
+  return { setServingAnchor, setServingAnchors, triggerServe, clear, sync };
 }

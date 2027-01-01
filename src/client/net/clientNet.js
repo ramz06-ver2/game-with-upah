@@ -479,11 +479,11 @@ export function createClientNet(callbacks) {
       }
     }, 1000 / 60);
 
-    // Lean 26 Hz pose packet (sent via WebRTC UDP-like 'fast' channel, or WSS fallback)
+    // Lean ~22 Hz (45 ms) pose packet (sent via WebRTC UDP-like 'fast' channel, or WSS fallback)
     hostPoseTimer = setInterval(() => {
       if (!hostSim) return;
       hostSendToGuests('pose', { pose: hostSim.getPosePacket() }, 'fast');
-    }, 38);
+    }, 45);
 
     // Periodic 4 Hz full state reconciliation (tiles, timers, orders, scores)
     hostSnapTimer = setInterval(() => {

@@ -261,4 +261,52 @@ console.log('5) Testing Tutorial Mode (1 of each recipe completes level) & lean 
   console.log('   OK (3/3 tutorial recipes completed -> 3 stars!)');
 }
 
+console.log('6) Testing Dual Serving Windows (left & right) on Burger Express...');
+{
+  const ctrl = createKitchenSim('burger_express', [{ id: 'p1', name: 'ChefA', color: '#ff0000' }], {
+    rng: () => 0.01, // deterministically pick classic_burger
+  });
+  const { sim } = ctrl;
+  const servingTiles = sim.tiles.filter((t) => t.type === TILE_TYPE.SERVING);
+  assert.equal(servingTiles.length, 2, 'Expected 2 serving windows on Burger Express');
+  const leftWin = servingTiles.find((t) => t.col === 0);
+  const rightWin = servingTiles.find((t) => t.col === sim.cols - 1);
+  assert.ok(leftWin && rightWin, 'Expected left (col=0) and right (col=cols-1) serving windows');
+
+  const chef = sim.chefs[0];
+  // Serve 1st burger on LEFT serving window
+  chef.heldItem = {
+    id: 701,
+    kind: 'plate',
+    dirty: false,
+    washProgress: 1,
+    contents: [
+      { type: 'bun', state: 'raw' },
+      { type: 'meat', state: 'cooked' },
+    ],
+  };
+  faceTile(sim, chef, leftWin);
+  ctrl.triggerAction('p1', 'interact');
+  assert.equal(sim.servedCount, 1);
+  assert.equal(sim.combo, 1);
+
+  // Serve 2nd burger on RIGHT serving window
+  chef.heldItem = {
+    id: 702,
+    kind: 'plate',
+    dirty: false,
+    washProgress: 1,
+    contents: [
+      { type: 'bun', state: 'raw' },
+      { type: 'meat', state: 'cooked' },
+    ],
+  };
+  faceTile(sim, chef, rightWin);
+  ctrl.triggerAction('p1', 'interact');
+  assert.equal(sim.servedCount, 2);
+  assert.equal(sim.combo, 2);
+  assert.ok(sim.score >= 140, `Expected score >= 140 after 2 burgers, got ${sim.score}`);
+  console.log(`   OK (left & right serving windows synced: served=${sim.servedCount}, combo=x${sim.combo}, score=${sim.score})`);
+}
+
 console.log('\nALL TESTS PASSED!');

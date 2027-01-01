@@ -358,6 +358,7 @@ export function createHud(root, actions) {
       <div id="hud-tutorial" class="tutorial-banner" style="display:none;"></div>
       <div class="hud-toolbar">
         <button id="btn-room-chip" class="room-chip">${esc(codeLabel)}</button>
+        <button id="btn-quality" class="btn btn-ghost btn-icon" title="Kualitas Grafis">${actions.getQuality?.() === 'lite' ? '⚡ Ringan' : '✨ HD'}</button>
         <button id="btn-mute" class="btn btn-ghost btn-icon">${actions.isMuted?.() ? '🔇' : '🔊'}</button>
         <button id="btn-exit" class="btn btn-ghost btn-icon">↩ Menu</button>
       </div>
@@ -392,9 +393,14 @@ export function createHud(root, actions) {
       timerEl: screenLayer.querySelector('#hud-timer'),
       timerRing: screenLayer.querySelector('#timer-ring'),
       timerText: screenLayer.querySelector('#timer-text'),
+      qualityBtn: screenLayer.querySelector('#btn-quality'),
       muteBtn: screenLayer.querySelector('#btn-mute'),
       lastOrderSig: '',
       lastTutText: '',
+      lastScore: -1,
+      lastTimerText: '',
+      lastWorldHtml: '',
+      lastWorldAt: 0,
     };
 
     screenLayer.querySelector('#btn-room-chip').addEventListener('click', () => {
@@ -405,6 +411,12 @@ export function createHud(root, actions) {
       } else {
         actions.onSwitchChef?.();
       }
+    });
+
+    hudRefs.qualityBtn.addEventListener('click', () => {
+      const q = actions.onToggleQuality?.();
+      hudRefs.qualityBtn.textContent = q === 'lite' ? '⚡ Ringan' : '✨ HD';
+      showToast(q === 'lite' ? 'Mode Grafis Ringan aktif' : 'Mode Grafis HD aktif');
     });
 
     hudRefs.muteBtn.addEventListener('click', () => {
@@ -487,8 +499,11 @@ export function createHud(root, actions) {
   function updatePlayHud(snap, parsedTiles, projectFn, customerBubbles = []) {
     if (screen !== 'play' || !hudRefs || !snap) return;
 
-    // Score & Combo
-    hudRefs.scoreVal.textContent = String(snap.score);
+    // Score & Combo (skip redundant DOM writes)
+    if (snap.score !== hudRefs.lastScore) {
+      hudRefs.lastScore = snap.score;
+      hudRefs.scoreVal.textContent = String(snap.score);
+    }
     if (snap.combo >= 2) {
       hudRefs.comboEl.style.display = 'inline-block';
       hudRefs.comboEl.textContent = `x${snap.combo} 🔥`;
@@ -576,7 +591,11 @@ export function createHud(root, actions) {
       }
     }
 
-    // 3D Projected World Overlays (progress bars, fire alerts, chef names, popups)
+    // 3D Projected World Overlays — throttled to ~28 FPS + diffed to avoid 60fps DOM thrash
+    const now = performance.now();
+    if (now - hudRefs.lastWorldAt < 36) return;
+    hudRefs.lastWorldAt = now;
+
     const nodes = [];
     if (snap.tiles && parsedTiles) {
       for (const dt of snap.tiles) {
@@ -642,7 +661,6 @@ export function createHud(root, actions) {
     }
 
     // Floating score popups
-    const now = performance.now();
     for (let i = popups.length - 1; i >= 0; i--) {
       const p = popups[i];
       const age = (now - p.born) / 1150;
@@ -652,11 +670,15 @@ export function createHud(root, actions) {
       }
       const pt = projectFn(p.x, p.y, p.z);
       if (pt) {
-        nodes.push(`<div class="score-popup" style="left:${pt.x}px;top:${pt.y}px;color:${p.color};">${esc(p.text)}</div>`);
+        nodes.push(`<div class="score-popup" style="left:${Math.round(pt.x)}px;top:${Math.round(pt.y)}px;color:${p.color};">${esc(p.text)}</div>`);
       }
     }
 
-    worldLayer.innerHTML = nodes.join('');
+    const nextWorldHtml = nodes.join('');
+    if (nextWorldHtml !== hudRefs.lastWorldHtml) {
+      hudRefs.lastWorldHtml = nextWorldHtml;
+      worldLayer.innerHTML = nextWorldHtml;
+    }
   }
 
   return {
