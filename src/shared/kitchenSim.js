@@ -23,6 +23,7 @@ const WASH_TIME = 1.75;
 const MAX_ORDERS = 5;
 const PLATE_RETURN_DELAY = 5.2;
 const GRAVITY = 19.0;
+const CLIENT_CTRL_TIMEOUT = 0.6;
 
 export const CHEF_COLORS = ['#ff5c5c', '#3b82f6', '#10b981', '#f59e0b'];
 export const DEFAULT_CHEF_STYLES = ['chef_classic', 'chef_pastry', 'chef_wok', 'chef_barista'];
@@ -106,6 +107,32 @@ export function stepChefMotion(chef, dt, tiles, cols, rows) {
   chef.z += chef.vz * dt;
   chef.speed = Math.hypot(chef.vx, chef.vz);
   resolveChefCollisions(chef, tiles, cols, rows);
+}
+
+// Exported split chef-to-chef separation helper for Guest Client-Side Prediction
+export function separateChefFromOthers(chef, others, tiles, cols, rows) {
+  if (!chef || chef.chopping || !others || others.length === 0) return;
+  const skipDistSq = (TILE * 3.5) * (TILE * 3.5);
+  const minDist = CHEF_RADIUS * 1.85;
+  let moved = false;
+  for (let i = 0; i < others.length; i++) {
+    const other = others[i];
+    if (!other || other.id === chef.id) continue;
+    const dx = chef.x - other.x;
+    const dz = chef.z - other.z;
+    const distSq = dx * dx + dz * dz;
+    if (distSq > skipDistSq) continue;
+    if (distSq < minDist * minDist && distSq > 1e-8) {
+      const d = Math.sqrt(distSq);
+      const overlap = minDist - d;
+      // Full push away from immovable chopping chef; 50% split when both mobile
+      const ratio = other.chopping ? 1.0 : 0.5;
+      chef.x += (dx / d) * overlap * ratio;
+      chef.z += (dz / d) * overlap * ratio;
+      moved = true;
+    }
+  }
+  if (moved) resolveChefCollisions(chef, tiles, cols, rows);
 }
 
 export function findTargetTileIndex(chef, tiles, cols, rows) {
@@ -229,6 +256,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       input: { moveX: 0, moveZ: 0, workHold: false },
       actionAnim: 0, // brief pop on interact/throw
       throwAnim: 0,
+      clientCtrlAt: -Infinity,
+      clientSeq: -1,
     };
   });
 
@@ -702,6 +731,69 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     emit('dash', { x: chef.x, z: chef.z, chefId: chef.id });
   }
 
+  function isClientControlled(chef) {
+    return chef.clientCtrlAt >= 0 && sim.time - chef.clientCtrlAt <= CLIENT_CTRL_TIMEOUT;
+  }
+
+  function applyClientState(chefId, state) {
+    if (!state || sim.gameOver || sim.paused) return false;
+    const chef = findChef(chefId);
+    if (!chef) return false;
+
+    const seq = typeof state.seq === 'number' && Number.isFinite(state.seq) ? state.seq : null;
+    if (seq !== null && seq <= chef.clientSeq) return false;
+
+    const sx = Number(state.x);
+    const sz = Number(state.z);
+    if (!Number.isFinite(sx) || !Number.isFinite(sz)) return false;
+
+    if (seq !== null) chef.clientSeq = seq;
+
+    // While strictly locked chopping, keep Host's lock position/rot authoritative
+    if (chef.chopping || chef.choppingTileIndex >= 0) {
+      chef.clientCtrlAt = sim.time;
+      return true;
+    }
+
+    // Sanity check: prevent physically impossible teleport jumps
+    const elapsed = chef.clientCtrlAt >= 0 ? clamp(sim.time - chef.clientCtrlAt, 0.016, 0.5) : 0.25;
+    const maxDist = DASH_SPEED * elapsed + 1.6;
+    const dist = Math.hypot(sx - chef.x, sz - chef.z);
+    if (dist > maxDist) {
+      return false;
+    }
+
+    chef.x = sx;
+    chef.z = sz;
+
+    const svx = Number(state.vx);
+    const svz = Number(state.vz);
+    if (Number.isFinite(svx) && Number.isFinite(svz)) {
+      const sp = Math.hypot(svx, svz);
+      const cap = DASH_SPEED * 1.08;
+      if (sp > cap && sp > 0) {
+        const k = cap / sp;
+        chef.vx = svx * k;
+        chef.vz = svz * k;
+        chef.speed = cap;
+      } else {
+        chef.vx = svx;
+        chef.vz = svz;
+        chef.speed = sp;
+      }
+    }
+
+    const srot = Number(state.rot);
+    if (Number.isFinite(srot)) {
+      chef.rot = srot;
+    }
+
+    resolveChefCollisions(chef, tiles, cols, rows);
+    updateTargetTile(chef);
+    chef.clientCtrlAt = sim.time;
+    return true;
+  }
+
   function setInput(chefId, input) {
     const chef = findChef(chefId);
     if (!chef) return;
@@ -710,9 +802,12 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     chef.input.workHold = Boolean(input.workHold);
   }
 
-  function triggerAction(chefId, action) {
+  function triggerAction(chefId, action, clientState = null) {
     const chef = findChef(chefId);
     if (!chef) return;
+    if (clientState) {
+      applyClientState(chefId, clientState);
+    }
     if (action === 'interact') handleInteract(chef);
     else if (action === 'dash') handleDash(chef);
     else if (action === 'throw') handleThrow(chef);
@@ -917,7 +1012,21 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       }
 
       chef.chopping = false;
-      stepChefMotion(chef, dt, tiles, cols, rows);
+      if (isClientControlled(chef)) {
+        // Client-authoritative movement: keep dash timers synced & gently coast between 22 Hz reports
+        chef.dashCooldown = Math.max(0, (chef.dashCooldown || 0) - dt);
+        chef.dashTimer = Math.max(0, (chef.dashTimer || 0) - dt);
+        const age = sim.time - chef.clientCtrlAt;
+        const fade = age < 0.12 ? 1 : Math.max(0, 1 - (age - 0.12) / 0.15);
+        if (fade > 0 && (chef.vx !== 0 || chef.vz !== 0)) {
+          chef.x += chef.vx * dt * fade;
+          chef.z += chef.vz * dt * fade;
+          resolveChefCollisions(chef, tiles, cols, rows);
+        }
+        chef.speed = Math.hypot(chef.vx, chef.vz) * fade;
+      } else {
+        stepChefMotion(chef, dt, tiles, cols, rows);
+      }
       updateTargetTile(chef);
 
       // Hold-work actions
@@ -987,22 +1096,33 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           const overlap = minDist - d;
           const nx = dx / d;
           const nz = dz / d;
+          const aRemote = isClientControlled(a);
+          const bRemote = isClientControlled(b);
           if (a.chopping) {
-            b.x += nx * overlap;
-            b.z += nz * overlap;
-            resolveCollisions(b);
+            if (!bRemote) {
+              b.x += nx * overlap;
+              b.z += nz * overlap;
+              resolveCollisions(b);
+            }
           } else if (b.chopping) {
-            a.x -= nx * overlap;
-            a.z -= nz * overlap;
-            resolveCollisions(a);
+            if (!aRemote) {
+              a.x -= nx * overlap;
+              a.z -= nz * overlap;
+              resolveCollisions(a);
+            }
           } else {
+            // Split 50/50 push: each side resolves its own half without fighting client-reported positions
             const push = overlap * 0.5;
-            a.x -= nx * push;
-            a.z -= nz * push;
-            b.x += nx * push;
-            b.z += nz * push;
-            resolveCollisions(a);
-            resolveCollisions(b);
+            if (!aRemote) {
+              a.x -= nx * push;
+              a.z -= nz * push;
+              resolveCollisions(a);
+            }
+            if (!bRemote) {
+              b.x += nx * push;
+              b.z += nz * push;
+              resolveCollisions(b);
+            }
           }
         }
       }
@@ -1241,7 +1361,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     return out;
   }
 
-  // Lean 25-30 Hz pose packet (chef positions & velocities only)
+  // Lean ~22 Hz pose packet (chef positions, velocities & action anims)
   function getPosePacket() {
     return {
       t: +sim.time.toFixed(3),
@@ -1258,6 +1378,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         chopping: c.chopping,
         washing: c.washing,
         spraying: c.spraying,
+        actionAnim: +c.actionAnim.toFixed(2),
+        throwAnim: +c.throwAnim.toFixed(2),
       })),
     };
   }
@@ -1351,9 +1473,11 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     sim,
     step,
     setInput,
+    applyClientState,
     triggerAction,
     getSnapshot,
     getPosePacket,
+    getLiveChefs: () => sim.chefs,
     hasActivePoseMotion,
     getPoseActionSig,
     drainEvents,

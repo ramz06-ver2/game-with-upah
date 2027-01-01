@@ -40,6 +40,9 @@ export function createClientNet(callbacks) {
   let hostSimTimer = null;
   let hostPoseTimer = null;
   let hostSnapTimer = null;
+  let hostLastTickAt = 0;
+  let hostLastUiSnapAt = 0;
+  let soloLastSnapAt = 0;
 
   // Peer map: peerId -> { pc, fast, reliable, ready, fallbackTimer }
   const peers = new Map();
@@ -48,8 +51,11 @@ export function createClientNet(callbacks) {
   let pingTimer = null;
   let pingMs = null;
 
-  // --- Smart input deduplication & throttle
+  // --- Smart input deduplication, state reports & throttle
   let lastSendAt = 0;
+  let lastStateSentAt = 0;
+  let lastSentPos = { x: NaN, z: NaN, rot: NaN };
+  let clientSeq = 0;
   let lastSentInput = { moveX: 0, moveZ: 0, workHold: false };
 
   function getSupaConfig() {
@@ -183,8 +189,9 @@ export function createClientNet(callbacks) {
       if (room?.hostId !== playerId) callbacks.onEvents?.(msg.events);
     } else if (msg.type === 'guest_input') {
       if (!hostSim || room?.hostId !== playerId) return;
+      if (msg.state) hostSim.applyClientState(peerId, msg.state);
       if (msg.input) hostSim.setInput(peerId, msg.input);
-      if (msg.action) hostSim.triggerAction(peerId, msg.action);
+      if (msg.action) hostSim.triggerAction(peerId, msg.action, msg.state || null);
     }
   }
 
@@ -370,6 +377,7 @@ export function createClientNet(callbacks) {
           callbacks.onRoomUpdate?.(room, playerId);
         } else if (msg.type === 'game_started') {
           room = msg.room;
+          resetInputThrottle();
           callbacks.onGameStart?.(room, msg.snapshot, playerId, 'online');
         } else if (msg.type === 'returned_lobby') {
           room = msg.room;
@@ -396,6 +404,14 @@ export function createClientNet(callbacks) {
   // =========================================================================
   // TRANSPORT B: Supabase Realtime Managed WSS + WebRTC Signaling
   // =========================================================================
+  function resetInputThrottle() {
+    lastSendAt = 0;
+    lastStateSentAt = 0;
+    lastSentPos = { x: NaN, z: NaN, rot: NaN };
+    lastSentInput = { moveX: 0, moveZ: 0, workHold: false };
+    soloLastSnapAt = 0;
+  }
+
   function stopHostLoop() {
     if (hostSimTimer) {
       clearInterval(hostSimTimer);
@@ -432,6 +448,36 @@ export function createClientNet(callbacks) {
     rtChannel.send({ type: 'broadcast', event, payload }).catch(() => {});
   }
 
+  function tickHost(nowMs = performance.now()) {
+    if (!hostSim || mode !== 'online_rt' || room?.hostId !== playerId) return;
+    const rawDt = (nowMs - hostLastTickAt) / 1000;
+    if (rawDt < 0.002) return;
+    hostLastTickAt = nowMs;
+    const dt = Math.min(0.05, rawDt);
+
+    hostSim.step(dt);
+    const events = hostSim.drainEvents();
+    if (events.length > 0) {
+      callbacks.onEvents?.(events);
+      hostSendToGuests('events', { events }, 'reliable');
+      const snap = hostSim.getSnapshot();
+      hostLastUiSnapAt = nowMs;
+      callbacks.onSnapshot?.(snap);
+      hostSendToGuests('snapshot', { snapshot: snap }, 'reliable');
+    } else if (nowMs - hostLastUiSnapAt >= 33) {
+      hostLastUiSnapAt = nowMs;
+      callbacks.onSnapshot?.(hostSim.getSnapshot());
+    }
+
+    if (hostSim.sim.gameOver) {
+      room = { ...room, status: 'gameover' };
+      const finalSnap = hostSim.getSnapshot();
+      callbacks.onSnapshot?.(finalSnap);
+      hostSendToGuests('snapshot', { snapshot: finalSnap }, 'reliable');
+      stopHostLoop();
+    }
+  }
+
   function hostStartMatch() {
     if (!room || room.hostId !== playerId) return;
     stopHostLoop();
@@ -448,36 +494,19 @@ export function createClientNet(callbacks) {
     );
 
     const initialSnap = hostSim.getSnapshot();
+    hostLastTickAt = performance.now();
+    hostLastUiSnapAt = hostLastTickAt;
     rtBroadcast('game_started', { room, snapshot: initialSnap });
     callbacks.onGameStart?.(room, initialSnap, playerId, 'online');
 
-    let lastTick = performance.now();
+    // Background-tab watchdog only (~30 Hz): skipped whenever rAF tickHost() is driving the simulation!
     hostSimTimer = setInterval(() => {
       if (!hostSim) return;
       const now = performance.now();
-      const dt = Math.min(0.05, (now - lastTick) / 1000);
-      lastTick = now;
-
-      hostSim.step(dt);
-      const events = hostSim.drainEvents();
-      if (events.length > 0) {
-        callbacks.onEvents?.(events);
-        hostSendToGuests('events', { events }, 'reliable');
-        // Send fresh full kitchen state right away when any interaction/event occurs
-        const snap = hostSim.getSnapshot();
-        callbacks.onSnapshot?.(snap);
-        hostSendToGuests('snapshot', { snapshot: snap }, 'reliable');
-      } else {
-        callbacks.onSnapshot?.(hostSim.getSnapshot());
+      if (now - hostLastTickAt >= 45) {
+        tickHost(now);
       }
-
-      if (hostSim.sim.gameOver) {
-        room = { ...room, status: 'gameover' };
-        const finalSnap = hostSim.getSnapshot();
-        hostSendToGuests('snapshot', { snapshot: finalSnap }, 'reliable');
-        stopHostLoop();
-      }
-    }, 1000 / 60);
+    }, 33);
 
     // Idle Pose Throttling: 45 ms (~22 Hz) while moving/changing action, 260 ms (~3.8 Hz) when all chefs idle or locked chopping!
     let lastPoseSentAt = 0;
@@ -637,6 +666,7 @@ export function createClientNet(callbacks) {
       ch.on('broadcast', { event: 'game_started' }, ({ payload }) => {
         if (!payload?.room || !payload?.snapshot) return;
         room = payload.room;
+        resetInputThrottle();
         callbacks.onGameStart?.(room, payload.snapshot, playerId, 'online');
       });
 
@@ -666,8 +696,9 @@ export function createClientNet(callbacks) {
 
       ch.on('broadcast', { event: 'guest_input' }, ({ payload }) => {
         if (!hostSim || !payload || room?.hostId !== playerId) return;
+        if (payload.state) hostSim.applyClientState(payload.fromId, payload.state);
         if (payload.input) hostSim.setInput(payload.fromId, payload.input);
-        if (payload.action) hostSim.triggerAction(payload.fromId, payload.action);
+        if (payload.action) hostSim.triggerAction(payload.fromId, payload.action, payload.state || null);
       });
 
       ch.on('broadcast', { event: 'player_leave' }, ({ payload }) => {
@@ -879,6 +910,7 @@ export function createClientNet(callbacks) {
 
   function leave() {
     stopPingLoop();
+    resetInputThrottle();
     if (mode === 'online_ws') {
       sendWS({ type: 'leave_room' });
     } else if (mode === 'online_rt') {
@@ -892,6 +924,7 @@ export function createClientNet(callbacks) {
 
   function startSolo(levelId, playerName = 'Chef', chefStyle = DEFAULT_CHEF_STYLES[0], isTutorial = false) {
     leave();
+    resetInputThrottle();
     mode = 'solo';
     activeChefIdx = 0;
     playerId = 'p1';
@@ -916,7 +949,20 @@ export function createClientNet(callbacks) {
     return playerId;
   }
 
-  function sendInput(input, nowMs) {
+  function formatClientState(localState, nowMs) {
+    if (!localState) return null;
+    clientSeq = Math.max(clientSeq + 1, Math.round(nowMs));
+    return {
+      seq: clientSeq,
+      x: Math.round(localState.x * 1000) / 1000,
+      z: Math.round(localState.z * 1000) / 1000,
+      vx: Math.round((localState.vx || 0) * 100) / 100,
+      vz: Math.round((localState.vz || 0) * 100) / 100,
+      rot: Math.round((localState.rot || 0) * 1000) / 1000,
+    };
+  }
+
+  function sendInput(input, nowMs, localState = null) {
     if (mode === 'solo' && soloSim) {
       const chef = soloSim.sim.chefs[activeChefIdx];
       if (chef) soloSim.setInput(chef.id, input);
@@ -933,65 +979,110 @@ export function createClientNet(callbacks) {
     const mx = Math.round((input.moveX || 0) * 100) / 100;
     const mz = Math.round((input.moveZ || 0) * 100) / 100;
     const wh = Boolean(input.workHold);
-    const changed =
+    const inputChanged =
       mx !== lastSentInput.moveX || mz !== lastSentInput.moveZ || wh !== lastSentInput.workHold;
+    const workChanged = wh !== lastSentInput.workHold;
     const stoppedNow = mx === 0 && mz === 0 && (lastSentInput.moveX !== 0 || lastSentInput.moveZ !== 0);
     const p2pReady = mode === 'online_rt' && hasActiveP2P();
-    const minGap = mode === 'online_ws' || p2pReady ? 33 : 42;
+    const minGap = mode === 'online_ws' || p2pReady ? 33 : 45;
+    const stateInterval = mode === 'online_ws' || p2pReady ? 45 : 55;
 
-    if (!changed) return;
-    if (!stoppedNow && wh === lastSentInput.workHold && nowMs - lastSendAt < minGap) return;
+    let shouldSend = false;
+    if (workChanged || stoppedNow) {
+      shouldSend = true;
+    } else if (inputChanged && nowMs - lastSendAt >= minGap) {
+      shouldSend = true;
+    } else if (localState) {
+      const moving =
+        (localState.speed || 0) > 0.04 ||
+        mx !== 0 ||
+        mz !== 0 ||
+        (localState.dashTimer || 0) > 0;
+      const posChanged =
+        Math.abs((localState.x || 0) - lastSentPos.x) > 0.005 ||
+        Math.abs((localState.z || 0) - lastSentPos.z) > 0.005 ||
+        Math.abs((localState.rot || 0) - lastSentPos.rot) > 0.015;
+      if (moving && nowMs - lastStateSentAt >= stateInterval) {
+        shouldSend = true;
+      } else if (posChanged && nowMs - lastStateSentAt >= 200) {
+        shouldSend = true;
+      } else if (nowMs - lastStateSentAt >= 420) {
+        shouldSend = true;
+      }
+    }
+
+    if (!shouldSend) return;
 
     lastSendAt = nowMs;
     lastSentInput = { moveX: mx, moveZ: mz, workHold: wh };
     const clean = { moveX: mx, moveZ: mz, workHold: wh };
+    const state = formatClientState(localState, nowMs);
+    if (state) {
+      lastStateSentAt = nowMs;
+      lastSentPos = { x: state.x, z: state.z, rot: state.rot };
+    }
 
     if (mode === 'online_ws') {
-      sendWS({ type: 'input', input: clean });
+      sendWS(state ? { type: 'input', input: clean, state } : { type: 'input', input: clean });
     } else {
       const hostPeer = room ? peers.get(room.hostId) : null;
       if (hostPeer?.ready && hostPeer.fast?.readyState === 'open') {
         try {
-          hostPeer.fast.send(JSON.stringify({ type: 'guest_input', input: clean }));
+          hostPeer.fast.send(
+            JSON.stringify(state ? { type: 'guest_input', input: clean, state } : { type: 'guest_input', input: clean })
+          );
           return;
         } catch {
           hostPeer.ready = false;
         }
       }
-      rtBroadcast('guest_input', { fromId: playerId, input: clean });
+      rtBroadcast('guest_input', state ? { fromId: playerId, input: clean, state } : { fromId: playerId, input: clean });
     }
   }
 
-  function sendAction(action) {
+  function sendAction(action, localState = null) {
     if (mode === 'solo' && soloSim) {
       const chef = soloSim.sim.chefs[activeChefIdx];
       if (chef) soloSim.triggerAction(chef.id, action);
     } else if (mode === 'online_ws') {
-      sendWS({ type: 'input', action });
+      const state = formatClientState(localState, performance.now());
+      sendWS(state ? { type: 'input', action, state } : { type: 'input', action });
     } else if (mode === 'online_rt') {
       if (room?.hostId === playerId && hostSim) {
         hostSim.triggerAction(playerId, action);
       } else {
+        const state = formatClientState(localState, performance.now());
         const hostPeer = room ? peers.get(room.hostId) : null;
         if (hostPeer?.ready && hostPeer.reliable?.readyState === 'open') {
           try {
-            hostPeer.reliable.send(JSON.stringify({ type: 'guest_input', action }));
+            hostPeer.reliable.send(
+              JSON.stringify(state ? { type: 'guest_input', action, state } : { type: 'guest_input', action })
+            );
             return;
           } catch {
             hostPeer.ready = false;
           }
         }
-        rtBroadcast('guest_input', { fromId: playerId, action });
+        rtBroadcast('guest_input', state ? { fromId: playerId, action, state } : { fromId: playerId, action });
       }
     }
   }
 
-  function stepSolo(dt) {
+  function stepSolo(dt, nowMs = performance.now()) {
     if (mode !== 'solo' || !soloSim) return;
     soloSim.step(dt);
     const evs = soloSim.drainEvents();
     if (evs.length > 0) callbacks.onEvents?.(evs);
-    callbacks.onSnapshot?.(soloSim.getSnapshot());
+    if (evs.length > 0 || soloSim.sim.gameOver || nowMs - soloLastSnapAt >= 33) {
+      soloLastSnapAt = nowMs;
+      callbacks.onSnapshot?.(soloSim.getSnapshot());
+    }
+  }
+
+  function getLiveChefs() {
+    if (mode === 'solo' && soloSim) return soloSim.getLiveChefs();
+    if (mode === 'online_rt' && room?.hostId === playerId && hostSim) return hostSim.getLiveChefs();
+    return null;
   }
 
   return {
@@ -1008,6 +1099,8 @@ export function createClientNet(callbacks) {
     sendInput,
     sendAction,
     stepSolo,
+    tickHost,
+    getLiveChefs,
     getMode: () => (mode === 'online_ws' || mode === 'online_rt' ? 'online' : mode),
     getTransportLabel,
     getPingMs: () => pingMs,

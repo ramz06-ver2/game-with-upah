@@ -619,74 +619,101 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
   targetHighlight.visible = false;
   group.add(targetHighlight);
 
-  function syncSnapshot(snapshot, activeTargetTileIdx, time) {
-    // Animate sink water & conveyor belts
+  // Cached dynamic tile state to skip redundant Map rebuilds & key checks on unchanged snapshots
+  let lastSnapshotRef = null;
+  const cachedDynMap = new Map();
+
+  function syncSnapshot(snapshot, activeTargetTileIdx, time, liveChefs = null) {
+    // Always run cheap GPU/uniform animations every frame
     for (const wm of waterMeshes) wm.uniforms.uTime.value = time;
     for (const cm of conveyorMats) {
       cm.mat.map.offset.x = -time * 0.55 * cm.dir;
     }
 
-    // Index dynamic tiles from snapshot
-    const dynMap = new Map();
-    if (snapshot && snapshot.tiles) {
-      for (const dt of snapshot.tiles) dynMap.set(dt.i, dt);
+    const snapChanged = snapshot !== lastSnapshotRef;
+    if (snapChanged) {
+      lastSnapshotRef = snapshot;
+      cachedDynMap.clear();
+      if (snapshot && snapshot.tiles) {
+        for (let i = 0; i < snapshot.tiles.length; i++) {
+          const dt = snapshot.tiles[i];
+          cachedDynMap.set(dt.i, dt);
+        }
+      }
     }
+
+    const chefsForKnife = liveChefs || snapshot?.chefs || null;
 
     for (let i = 0; i < tileVisuals.length; i++) {
       const vis = tileVisuals[i];
       if (!vis.itemAnchor) continue;
-      const dyn = dynMap.get(i);
+      const dyn = cachedDynMap.get(i);
       const item = dyn ? dyn.item : null;
       const fire = dyn ? dyn.fire : 0;
 
-      // Sync item mesh
-      const nextKey = getItemVisualKey(item);
-      if (nextKey !== vis.itemKey) {
-        if (vis.itemMesh) {
-          vis.itemAnchor.remove(vis.itemMesh);
-          vis.itemMesh = null;
+      if (snapChanged) {
+        // Sync item mesh only when snapshot changes
+        const nextKey = getItemVisualKey(item);
+        if (nextKey !== vis.itemKey) {
+          if (vis.itemMesh) {
+            vis.itemAnchor.remove(vis.itemMesh);
+            vis.itemMesh = null;
+          }
+          vis.itemKey = nextKey;
+          vis.panSlotKey = '';
+          if (item) {
+            vis.itemMesh = createItemMesh(item, steelTex);
+            if (vis.itemMesh) vis.itemAnchor.add(vis.itemMesh);
+          }
         }
-        vis.itemKey = nextKey;
-        if (item) {
-          vis.itemMesh = createItemMesh(item, steelTex);
-          if (vis.itemMesh) vis.itemAnchor.add(vis.itemMesh);
+
+        // Conveyor smooth slide offset
+        if (vis.tile.type === TILE_TYPE.CONVEYOR) {
+          const dirX = vis.tile.conveyorDir ? vis.tile.conveyorDir.x : 1;
+          vis.itemAnchor.position.x = dyn ? (dyn.cp - 0.1) * dirX * (TILE * 0.45) : 0;
+        }
+
+        // Dynamic liquid / patty visual inside pot or pan (cached panSlot key avoids per-frame mesh churn!)
+        if (vis.itemMesh && item && (item.kind === 'pot' || item.kind === 'pan')) {
+          if (item.kind === 'pot') {
+            const liq = vis.itemMesh.getObjectByName('liquid');
+            if (liq) {
+              const ings = item.ingredients || [];
+              liq.visible = ings.length > 0;
+              if (ings.length > 0) {
+                const isOnion = ings[0].type === 'onion';
+                const col = item.burned ? '#1c1917' : isOnion ? '#f59e0b' : '#ef4444';
+                liq.material.color.set(col);
+                liq.position.y = 0.18 + ings.length * 0.065;
+                const isDone = item.cookProgress >= 1 && !item.burned;
+                liq.material.emissive.set(isDone ? '#ff7b00' : '#000000');
+              }
+            }
+          } else {
+            const slot = vis.itemMesh.getObjectByName('panSlot');
+            if (slot) {
+              const ings = item.ingredients || [];
+              const st = ings.length > 0 ? (item.burned ? 'burned' : item.cookProgress >= 1 ? 'cooked' : 'chopped') : '';
+              const nextPanKey = ings.length > 0 ? `${ings[0].type}:${st}` : '';
+              if (nextPanKey !== vis.panSlotKey) {
+                vis.panSlotKey = nextPanKey;
+                slot.clear();
+                if (ings.length > 0) {
+                  const pm = createIngredientMesh(ings[0].type, st);
+                  slot.add(pm);
+                }
+              }
+            }
+          }
         }
       }
 
-      // Conveyor smooth slide offset
-      if (vis.tile.type === TILE_TYPE.CONVEYOR && dyn) {
-        const dirX = vis.tile.conveyorDir ? vis.tile.conveyorDir.x : 1;
-        vis.itemAnchor.position.x = (dyn.cp - 0.1) * dirX * (TILE * 0.45);
-      }
-
-      // Dynamic liquid / patty visual inside pot or pan
-      if (vis.itemMesh && item && (item.kind === 'pot' || item.kind === 'pan')) {
-        if (item.kind === 'pot') {
-          const liq = vis.itemMesh.getObjectByName('liquid');
-          if (liq) {
-            const ings = item.ingredients || [];
-            liq.visible = ings.length > 0;
-            if (ings.length > 0) {
-              const isOnion = ings[0].type === 'onion';
-              const col = item.burned ? '#1c1917' : isOnion ? '#f59e0b' : '#ef4444';
-              liq.material.color.set(col);
-              liq.position.y = 0.18 + ings.length * 0.065;
-              const isDone = item.cookProgress >= 1 && !item.burned;
-              liq.material.emissive.set(isDone ? '#ff7b00' : '#000000');
-              liq.material.emissiveIntensity = isDone ? 0.25 + Math.sin(time * 8) * 0.15 : 0;
-            }
-          }
-        } else {
-          const slot = vis.itemMesh.getObjectByName('panSlot');
-          if (slot) {
-            slot.clear();
-            const ings = item.ingredients || [];
-            if (ings.length > 0) {
-              const st = item.burned ? 'burned' : item.cookProgress >= 1 ? 'cooked' : 'chopped';
-              const pm = createIngredientMesh(ings[0].type, st);
-              slot.add(pm);
-            }
-          }
+      // Cheap time-driven emissive pulse on cooked pot liquid
+      if (vis.itemMesh && item && item.kind === 'pot' && item.ingredients?.length > 0) {
+        const liq = vis.itemMesh.getObjectByName('liquid');
+        if (liq) {
+          const isDone = item.cookProgress >= 1 && !item.burned;
+          liq.material.emissiveIntensity = isDone ? 0.25 + Math.sin(time * 8) * 0.15 : 0;
         }
       }
 
@@ -703,10 +730,18 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
               : 0.28;
       }
 
-      // Knife idle vs chopping animation
+      // Knife idle vs chopping animation (uses live/predicted chefs every frame)
       if (vis.knife) {
-        const someoneChopping =
-          snapshot && snapshot.chefs && snapshot.chefs.some((c) => c.chopping && c.targetTileIndex === i);
+        let someoneChopping = false;
+        if (chefsForKnife) {
+          for (let cIdx = 0; cIdx < chefsForKnife.length; cIdx++) {
+            const ch = chefsForKnife[cIdx];
+            if (ch.chopping && ch.targetTileIndex === i) {
+              someoneChopping = true;
+              break;
+            }
+          }
+        }
         if (someoneChopping) {
           vis.knife.position.set(0, 1.32 + Math.sin(time * 26) * 0.14, 0.02);
           vis.knife.rotation.set(Math.sin(time * 26) * 0.3, 0, 0);

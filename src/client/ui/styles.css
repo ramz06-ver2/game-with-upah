@@ -793,6 +793,14 @@ body {
   overflow: hidden;
 }
 
+.w-anchor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+
 .w-progress {
   position: absolute;
   transform: translate(-50%, -100%);

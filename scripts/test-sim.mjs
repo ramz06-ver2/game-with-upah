@@ -374,4 +374,37 @@ console.log('7) Testing Strict Chopping Lock, 25% faster chop, +20s orders, 180m
   console.log('   OK (Strict Chopping Lock, 180ms cooldown, +20s timeLimit & idle throttle verified)');
 }
 
+console.log('8) Testing Client-Authoritative State Sync, Seq Guard, Teleport Rejection & Action State Sync...');
+{
+  const ctrl = createKitchenSim('bistro_sunlit', [
+    { id: 'p1', name: 'Host', color: '#ff0000' },
+    { id: 'p2', name: 'Guest', color: '#0000ff' },
+  ]);
+  const { sim } = ctrl;
+  const g = sim.chefs[1];
+  const initX = g.x;
+  const initZ = g.z;
+
+  // Plausible move accepted
+  const ok1 = ctrl.applyClientState('p2', { seq: 100, x: initX + 0.4, z: initZ, vx: 4.5, vz: 0, rot: Math.PI / 2 });
+  assert.equal(ok1, true, 'Expected plausible client state to be accepted');
+  assert.ok(Math.abs(g.x - (initX + 0.4)) < 0.01);
+
+  // Stale/out-of-order seq rejected
+  const stale = ctrl.applyClientState('p2', { seq: 99, x: initX, z: initZ, vx: 0, vz: 0, rot: 0 });
+  assert.equal(stale, false, 'Expected out-of-order seq packet to be rejected');
+  assert.ok(Math.abs(g.x - (initX + 0.4)) < 0.01);
+
+  // Impossible teleport jump rejected
+  const tp = ctrl.applyClientState('p2', { seq: 101, x: initX + 9.0, z: initZ + 9.0, vx: 0, vz: 0, rot: 0 });
+  assert.equal(tp, false, 'Expected impossible teleport jump to be rejected');
+  assert.ok(Math.abs(g.x - (initX + 0.4)) < 0.01);
+
+  // Pose packet carries actionAnim & throwAnim
+  const pose = ctrl.getPosePacket();
+  assert.equal(typeof pose.chefs[0].actionAnim, 'number');
+  assert.equal(typeof pose.chefs[0].throwAnim, 'number');
+  console.log('   OK (applyClientState seq guard, sanity cap & pose packet verified)');
+}
+
 console.log('\nALL TESTS PASSED!');

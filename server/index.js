@@ -316,11 +316,14 @@ wss.on('connection', (ws) => {
       case 'input': {
         const room = rooms.get(client.roomCode);
         if (!room || !room.simInstance || room.status !== 'playing') return;
+        if (msg.state) {
+          room.simInstance.applyClientState(client.id, msg.state);
+        }
         if (msg.input) {
           room.simInstance.setInput(client.id, msg.input);
         }
         if (msg.action) {
-          room.simInstance.triggerAction(client.id, msg.action);
+          room.simInstance.triggerAction(client.id, msg.action, msg.state || null);
         }
         break;
       }

@@ -6,6 +6,7 @@ import {
   DASH_COOLDOWN,
   DASH_DURATION,
   findTargetTileIndex,
+  separateChefFromOthers,
   stepChefMotion,
 } from '../shared/kitchenSim.js';
 import { INGREDIENTS } from '../shared/recipes.js';
@@ -108,8 +109,14 @@ let parsedGrid = null;
 let diorama = null;
 const chefMeshes = new Map();
 const chefDisplay = new Map(); // smooth 60fps interpolation & dead-reckoning for remote chefs
+const chefPoseAt = new Map(); // per-chef timestamp of latest pose update
+const chefRenderViews = new Map(); // reusable render view objects (zero per-frame spread)
+const displayChefs = [];
+const remoteForSep = [];
+const localChopProgress = new Map(); // tileIdx -> { authVal, visVal } for 60fps Guest chop bar
 let predictedLocalChef = null; // 60fps Client-Side Prediction state for online Guest
-let lastPoseAt = 0;
+let lastPoseSimTime = -1;
+let lastDynamicSnapRef = null;
 const floorItemMeshes = new Map();
 const projectileMeshes = new Map();
 let latestSnapshot = null;
@@ -127,7 +134,12 @@ function loadStageScene(levelId) {
   for (const m of chefMeshes.values()) scene.remove(m.root);
   chefMeshes.clear();
   chefDisplay.clear();
+  chefPoseAt.clear();
+  chefRenderViews.clear();
+  localChopProgress.clear();
   predictedLocalChef = null;
+  lastPoseSimTime = -1;
+  lastDynamicSnapRef = null;
   for (const m of floorItemMeshes.values()) scene.remove(m.mesh);
   floorItemMeshes.clear();
   for (const m of projectileMeshes.values()) scene.remove(m.mesh);
@@ -225,7 +237,7 @@ function handleEvents(events) {
   }
 }
 
-function reconcileLocalChef(authChef, allChefs = []) {
+function reconcileLocalChef(authChef, now = performance.now()) {
   if (!authChef) return;
   if (!predictedLocalChef || predictedLocalChef.id !== authChef.id) {
     predictedLocalChef = {
@@ -241,46 +253,112 @@ function reconcileLocalChef(authChef, allChefs = []) {
       dashDirX: Math.sin(authChef.rot || 0),
       dashDirZ: Math.cos(authChef.rot || 0),
       chopping: Boolean(authChef.chopping),
+      localChopLock: false,
+      localChopTileIdx: -1,
+      localChopLockAt: 0,
+      visualOffsetX: 0,
+      visualOffsetZ: 0,
+      idleDivergeSince: 0,
       input: { moveX: 0, moveZ: 0, workHold: false },
     };
     return;
   }
 
-  predictedLocalChef.chopping = Boolean(authChef.chopping);
   if (authChef.chopping) {
-    // Locked chopping: gently align facing & zero velocity without jarring snap
+    const wasChopping = predictedLocalChef.chopping && !predictedLocalChef.localChopLock;
+    predictedLocalChef.localChopLock = false;
+    predictedLocalChef.localChopTileIdx = -1;
+    predictedLocalChef.chopping = true;
     predictedLocalChef.vx = 0;
     predictedLocalChef.vz = 0;
     predictedLocalChef.speed = 0;
     predictedLocalChef.dashTimer = 0;
     predictedLocalChef.rot = authChef.rot;
-    predictedLocalChef.x += (authChef.x - predictedLocalChef.x) * 0.25;
-    predictedLocalChef.z += (authChef.z - predictedLocalChef.z) * 0.25;
+    predictedLocalChef.idleDivergeSince = 0;
+
+    // Lock position ONCE on chop entry (or if clearly off) using decaying visualOffset instead of repeated sliding
+    const gap = Math.hypot(authChef.x - predictedLocalChef.x, authChef.z - predictedLocalChef.z);
+    if (!wasChopping || gap > 0.35) {
+      const oldVisX = predictedLocalChef.x + predictedLocalChef.visualOffsetX;
+      const oldVisZ = predictedLocalChef.z + predictedLocalChef.visualOffsetZ;
+      predictedLocalChef.x = authChef.x;
+      predictedLocalChef.z = authChef.z;
+      const ox = oldVisX - authChef.x;
+      const oz = oldVisZ - authChef.z;
+      const oLen = Math.hypot(ox, oz);
+      if (oLen > 0.5) {
+        const s = 0.5 / oLen;
+        predictedLocalChef.visualOffsetX = ox * s;
+        predictedLocalChef.visualOffsetZ = oz * s;
+      } else {
+        predictedLocalChef.visualOffsetX = ox;
+        predictedLocalChef.visualOffsetZ = oz;
+      }
+    }
     return;
   }
 
-  // Distance-based & collision hysteresis reconciliation (prevents rubber-band loops when bumping!)
-  let minPartnerDist = Infinity;
-  for (const other of allChefs) {
-    if (!other || other.id === authChef.id) continue;
-    const d = Math.hypot(other.x - predictedLocalChef.x, other.z - predictedLocalChef.z);
-    if (d < minPartnerDist) minPartnerDist = d;
+  // Host says not chopping: honor local chop-lock briefly until confirmed or 400ms safety timeout
+  if (predictedLocalChef.localChopLock) {
+    if (now - predictedLocalChef.localChopLockAt < 400) {
+      return;
+    }
+    predictedLocalChef.localChopLock = false;
+    predictedLocalChef.localChopTileIdx = -1;
   }
+  predictedLocalChef.chopping = false;
 
-  const nearCollision = minPartnerDist < 1.6 * 1.6;
-  const farApart = minPartnerDist > 3.5 * 1.6;
-  const deadband = nearCollision ? 0.14 : farApart ? 0.16 : 0.08;
-
+  // Client-authoritative movement: do NOT tug local prediction during normal motion!
+  // Only snap on huge divergence (>3.5 units, e.g. reset/rejected jump) or glide gently if idle drift persists >500ms.
   const err = Math.hypot(authChef.x - predictedLocalChef.x, authChef.z - predictedLocalChef.z);
-  if (err > 1.8) {
+  if (err > 3.5) {
     predictedLocalChef.x = authChef.x;
     predictedLocalChef.z = authChef.z;
     predictedLocalChef.vx = authChef.vx || 0;
     predictedLocalChef.vz = authChef.vz || 0;
-  } else if (err >= deadband) {
-    const factor = nearCollision ? 0.15 : farApart ? 0.14 : err > 0.65 ? 0.3 : 0.18;
-    predictedLocalChef.x += (authChef.x - predictedLocalChef.x) * factor;
-    predictedLocalChef.z += (authChef.z - predictedLocalChef.z) * factor;
+    predictedLocalChef.visualOffsetX = 0;
+    predictedLocalChef.visualOffsetZ = 0;
+    predictedLocalChef.idleDivergeSince = 0;
+  } else if (err > 0.35 && (predictedLocalChef.speed || 0) < 0.08) {
+    if (!predictedLocalChef.idleDivergeSince) {
+      predictedLocalChef.idleDivergeSince = now;
+    } else if (now - predictedLocalChef.idleDivergeSince > 500) {
+      const dx = (authChef.x - predictedLocalChef.x) * 0.35;
+      const dz = (authChef.z - predictedLocalChef.z) * 0.35;
+      predictedLocalChef.x += dx;
+      predictedLocalChef.z += dz;
+      predictedLocalChef.visualOffsetX -= dx;
+      predictedLocalChef.visualOffsetZ -= dz;
+      predictedLocalChef.idleDivergeSince = now - 350;
+    }
+  } else {
+    predictedLocalChef.idleDivergeSince = 0;
+  }
+}
+
+function rebaseGuestChopProgress(snap) {
+  if (!snap?.tiles) {
+    localChopProgress.clear();
+    return;
+  }
+  const activeTiles = new Set();
+  for (let i = 0; i < snap.tiles.length; i++) {
+    const dt = snap.tiles[i];
+    const item = dt.item;
+    if (item && item.kind === 'ingredient' && item.state === 'raw' && item.chopProgress > 0 && item.chopProgress < 1) {
+      activeTiles.add(dt.i);
+      const prev = localChopProgress.get(dt.i);
+      const authVal = item.chopProgress;
+      if (!prev || prev.visVal - authVal > 0.35) {
+        localChopProgress.set(dt.i, { authVal, visVal: authVal });
+      } else {
+        prev.authVal = authVal;
+        if (authVal > prev.visVal) prev.visVal = authVal;
+      }
+    }
+  }
+  for (const key of localChopProgress.keys()) {
+    if (!activeTiles.has(key)) localChopProgress.delete(key);
   }
 }
 
@@ -303,11 +381,14 @@ const net = createClientNet({
     loadStageScene(room.levelId);
     clearPreviewChefs();
     latestSnapshot = snapshot;
-    lastPoseAt = performance.now();
+    const now = performance.now();
+    lastPoseSimTime = typeof snapshot?.time === 'number' ? snapshot.time : -1;
+    chefPoseAt.clear();
+    for (const c of snapshot.chefs || []) chefPoseAt.set(c.id, now);
     predictedLocalChef = null;
     if (mode === 'online' && net.isGuestOnline()) {
       const me = snapshot.chefs.find((c) => c.id === pid);
-      if (me) reconcileLocalChef(me);
+      if (me) reconcileLocalChef(me, now);
     }
     screenState = 'play';
     hud.setScreen('play', {
@@ -338,24 +419,70 @@ const net = createClientNet({
   },
   onPose(pose) {
     if (!latestSnapshot || !pose?.chefs) return;
-    lastPoseAt = performance.now();
+    if (typeof pose.t === 'number') {
+      // Drop out-of-order UDP pose packets while allowing new-match resets
+      if (lastPoseSimTime >= 0 && pose.t < lastPoseSimTime && lastPoseSimTime - pose.t < 1.0) {
+        return;
+      }
+      lastPoseSimTime = pose.t;
+    }
+    const now = performance.now();
     const myId = net.getPlayerId();
+    const isGuest = net.isGuestOnline();
     for (const pc of pose.chefs) {
       const target = latestSnapshot.chefs.find((c) => c.id === pc.id);
       if (!target) continue;
       Object.assign(target, pc);
-      if (pc.id === myId && net.isGuestOnline()) {
-        reconcileLocalChef(pc, latestSnapshot.chefs);
+      chefPoseAt.set(pc.id, now);
+      if (pc.id === myId && isGuest) {
+        reconcileLocalChef(pc, now);
       }
     }
   },
   onSnapshot(snap) {
+    const now = performance.now();
+    const isGuest = net.isGuestOnline();
+    const snapStaleVsPose =
+      isGuest &&
+      latestSnapshot &&
+      snap.levelId === latestSnapshot.levelId &&
+      typeof snap.time === 'number' &&
+      lastPoseSimTime >= 0 &&
+      snap.time < lastPoseSimTime &&
+      lastPoseSimTime - snap.time < 1.5;
+
+    if (snapStaleVsPose && snap.chefs) {
+      // Preserve fresher pose motion fields so late 4 Hz reliable snapshots never pull remote chefs backward!
+      for (const sc of snap.chefs) {
+        const prev = latestSnapshot.chefs.find((c) => c.id === sc.id);
+        if (!prev) continue;
+        sc.x = prev.x;
+        sc.z = prev.z;
+        sc.vx = prev.vx;
+        sc.vz = prev.vz;
+        sc.rot = prev.rot;
+        sc.speed = prev.speed;
+        sc.dashTimer = prev.dashTimer;
+        sc.chopping = prev.chopping;
+        sc.washing = prev.washing;
+        sc.spraying = prev.spraying;
+        sc.targetTileIndex = prev.targetTileIndex;
+        if (prev.actionAnim > sc.actionAnim) sc.actionAnim = prev.actionAnim;
+        if (prev.throwAnim > sc.throwAnim) sc.throwAnim = prev.throwAnim;
+      }
+    } else if (snap.chefs) {
+      if (typeof snap.time === 'number') lastPoseSimTime = snap.time;
+      for (const sc of snap.chefs) chefPoseAt.set(sc.id, now);
+    }
+
     latestSnapshot = snap;
-    lastPoseAt = performance.now();
-    const myId = net.getPlayerId();
-    if (net.isGuestOnline()) {
+    if (isGuest) {
+      rebaseGuestChopProgress(snap);
+      const myId = net.getPlayerId();
       const me = snap.chefs.find((c) => c.id === myId);
-      if (me) reconcileLocalChef(me, snap.chefs);
+      if (me && (!snapStaleVsPose || !predictedLocalChef)) {
+        reconcileLocalChef(me, now);
+      }
     }
     if (snap.gameOver && screenState !== 'gameover') {
       screenState = 'gameover';
@@ -450,21 +577,51 @@ const controls = createControls({
   onAction(action) {
     if (screenState === 'play') {
       audio.unlock();
-      // Instant local dash prediction for Guest (blocked while strictly locked chopping!)
-      if (
-        action === 'dash' &&
-        net.isGuestOnline() &&
-        predictedLocalChef &&
-        !predictedLocalChef.chopping &&
-        predictedLocalChef.dashCooldown <= 0
-      ) {
-        predictedLocalChef.dashTimer = DASH_DURATION;
-        predictedLocalChef.dashCooldown = DASH_COOLDOWN;
-        predictedLocalChef.dashDirX = Math.sin(predictedLocalChef.rot);
-        predictedLocalChef.dashDirZ = Math.cos(predictedLocalChef.rot);
-        fx.burstDash(predictedLocalChef.x, predictedLocalChef.z);
+      const isGuest = net.isGuestOnline();
+      if (isGuest && predictedLocalChef) {
+        // Instant local dash prediction for Guest (blocked while strictly locked chopping!)
+        if (
+          action === 'dash' &&
+          !predictedLocalChef.chopping &&
+          !predictedLocalChef.localChopLock &&
+          predictedLocalChef.dashCooldown <= 0
+        ) {
+          predictedLocalChef.dashTimer = DASH_DURATION;
+          predictedLocalChef.dashCooldown = DASH_COOLDOWN;
+          predictedLocalChef.dashDirX = Math.sin(predictedLocalChef.rot);
+          predictedLocalChef.dashDirZ = Math.cos(predictedLocalChef.rot);
+          fx.burstDash(predictedLocalChef.x, predictedLocalChef.z);
+        } else if (action === 'work' && !predictedLocalChef.chopping && !predictedLocalChef.localChopLock && parsedGrid && latestSnapshot) {
+          // Instant local chop-lock prediction so Guest stops immediately & faces cutting board without sliding!
+          const myId = net.getPlayerId();
+          const myChef = latestSnapshot.chefs.find((c) => c.id === myId);
+          if (!myChef?.heldItem) {
+            const targetIdx = findTargetTileIndex(
+              predictedLocalChef,
+              parsedGrid.tiles,
+              parsedGrid.cols,
+              parsedGrid.rows
+            );
+            const tile = targetIdx >= 0 ? parsedGrid.tiles[targetIdx] : null;
+            if (tile && tile.type === TILE_TYPE.CHOPPING) {
+              const dyn = latestSnapshot.tiles?.find((t) => t.i === targetIdx);
+              const item = dyn?.item;
+              if (item && item.kind === 'ingredient' && item.state === 'raw' && INGREDIENTS[item.type]?.choppable) {
+                predictedLocalChef.localChopLock = true;
+                predictedLocalChef.localChopTileIdx = targetIdx;
+                predictedLocalChef.localChopLockAt = performance.now();
+                predictedLocalChef.chopping = true;
+                predictedLocalChef.vx = 0;
+                predictedLocalChef.vz = 0;
+                predictedLocalChef.speed = 0;
+                predictedLocalChef.dashTimer = 0;
+                predictedLocalChef.rot = Math.atan2(tile.x - predictedLocalChef.x, tile.z - predictedLocalChef.z);
+              }
+            }
+          }
+        }
       }
-      net.sendAction(action);
+      net.sendAction(action, isGuest ? predictedLocalChef : null);
     }
   },
   onSwitchChef() {
@@ -582,15 +739,50 @@ function animate(now) {
 
   if (screenState === 'play') {
     const input = controls.read();
-    net.sendInput(input, now);
+    const isGuest = net.isGuestOnline();
     if (net.getMode() === 'solo') {
-      net.stepSolo(dt);
-    } else if (net.isGuestOnline() && predictedLocalChef && parsedGrid) {
-      // 60 FPS Client-Side Prediction (paused automatically during Strict Chopping Lock!)
-      if (!predictedLocalChef.chopping) {
-        predictedLocalChef.input = input;
-        stepChefMotion(predictedLocalChef, dt, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows);
+      net.sendInput(input, now);
+      net.stepSolo(dt, now);
+    } else if (!isGuest) {
+      net.sendInput(input, now);
+      net.tickHost(now);
+    } else {
+      if (predictedLocalChef && parsedGrid) {
+        // Expire unconfirmed local chop-lock after 400ms safety timeout
+        if (predictedLocalChef.localChopLock && now - predictedLocalChef.localChopLockAt >= 400) {
+          predictedLocalChef.localChopLock = false;
+          predictedLocalChef.localChopTileIdx = -1;
+          predictedLocalChef.chopping = false;
+        }
+        // Smoothly decay visualOffset toward 0
+        const vDecay = Math.exp(-dt * 12);
+        predictedLocalChef.visualOffsetX *= vDecay;
+        predictedLocalChef.visualOffsetZ *= vDecay;
+        if (Math.abs(predictedLocalChef.visualOffsetX) < 0.001) predictedLocalChef.visualOffsetX = 0;
+        if (Math.abs(predictedLocalChef.visualOffsetZ) < 0.001) predictedLocalChef.visualOffsetZ = 0;
+
+        // 60 FPS Client-Side Prediction (paused during Strict Chopping Lock!)
+        if (!predictedLocalChef.chopping && !predictedLocalChef.localChopLock) {
+          predictedLocalChef.input = input;
+          stepChefMotion(predictedLocalChef, dt, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows);
+
+          // Split 50/50 chef separation against other chefs' displayed positions
+          remoteForSep.length = 0;
+          if (latestSnapshot?.chefs) {
+            const myId = net.getPlayerId();
+            for (let i = 0; i < latestSnapshot.chefs.length; i++) {
+              const oc = latestSnapshot.chefs[i];
+              if (oc.id === myId) continue;
+              const disp = chefDisplay.get(oc.id);
+              remoteForSep.push(disp ? { id: oc.id, x: disp.x, z: disp.z, chopping: oc.chopping } : oc);
+            }
+          }
+          if (remoteForSep.length > 0) {
+            separateChefFromOthers(predictedLocalChef, remoteForSep, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows);
+          }
+        }
       }
+      net.sendInput(input, now, predictedLocalChef);
     }
   }
 
@@ -613,26 +805,30 @@ function animate(now) {
   let panicAmt = 0;
   if (latestSnapshot && (screenState === 'play' || screenState === 'gameover')) {
     const myId = net.getPlayerId();
+    const isOnline = net.getMode() === 'online';
     const isGuest = net.isGuestOnline();
-    const myChef = latestSnapshot.chefs.find((c) => c.id === myId);
+    const liveChefs = net.getLiveChefs();
+    const sourceChefs = liveChefs || latestSnapshot.chefs;
+
+    const myChef = sourceChefs.find((c) => c.id === myId);
     const targetIdx =
       isGuest && predictedLocalChef && parsedGrid
-        ? findTargetTileIndex(predictedLocalChef, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows)
+        ? predictedLocalChef.localChopLock && predictedLocalChef.localChopTileIdx >= 0
+          ? predictedLocalChef.localChopTileIdx
+          : findTargetTileIndex(predictedLocalChef, parsedGrid.tiles, parsedGrid.cols, parsedGrid.rows)
         : myChef
           ? myChef.targetTileIndex
           : -1;
 
-    diorama.syncSnapshot(latestSnapshot, screenState === 'play' ? targetIdx : -1, elapsed);
-    syncDynamicItems(latestSnapshot);
-
-    // Sync chef meshes: Client-Side Prediction for local Guest + Velocity Extrapolation (Dead Reckoning) for remotes
+    // Sync chef meshes: Live refs for Solo/Host, Client-Authoritative Prediction + VisualOffset for Guest,
+    // and per-chef Dead Reckoning (clamped 0.18s) for remotes — zero per-frame object spread!
     const liveIds = new Set();
-    const isOnline = net.getMode() === 'online';
-    const extDt = isOnline ? Math.min(0.12, Math.max(0, (now - lastPoseAt) / 1000)) : 0;
-    const interpBlend = isOnline ? 1 - Math.exp(-dt * 20) : 1;
+    const remoteBlend = 1 - Math.exp(-dt * 20);
+    const hostGuestBlend = 1 - Math.exp(-dt * 24);
+    displayChefs.length = 0;
 
-    const displayChefs = [];
-    latestSnapshot.chefs.forEach((c, idx) => {
+    for (let idx = 0; idx < sourceChefs.length; idx++) {
+      const c = sourceChefs[idx];
       liveIds.add(c.id);
       let cm = chefMeshes.get(c.id);
       const styleId = c.chefStyle || CHEF_IDS[idx % CHEF_IDS.length];
@@ -649,45 +845,119 @@ function animate(now) {
       let renderRot = c.rot;
       let renderSpeed = c.speed;
       let renderDash = c.dashTimer;
+      let renderChopping = c.chopping;
+      let renderTargetTile = c.targetTileIndex;
 
       if (isGuest && c.id === myId && predictedLocalChef) {
-        renderX = predictedLocalChef.x;
-        renderZ = predictedLocalChef.z;
+        renderX = predictedLocalChef.x + predictedLocalChef.visualOffsetX;
+        renderZ = predictedLocalChef.z + predictedLocalChef.visualOffsetZ;
         renderRot = predictedLocalChef.rot;
         renderSpeed = predictedLocalChef.speed;
         renderDash = Math.max(c.dashTimer, predictedLocalChef.dashTimer);
+        renderChopping = Boolean(predictedLocalChef.chopping || predictedLocalChef.localChopLock);
+        renderTargetTile = targetIdx;
+      } else if (liveChefs) {
+        // Solo or Host mode: own chef is direct 60fps; remote guest chefs on Host glide smoothly between 22Hz reports
+        if (isOnline && c.id !== myId) {
+          let disp = chefDisplay.get(c.id);
+          if (!disp || Math.hypot(c.x - disp.x, c.z - disp.z) > 4.0) {
+            disp = { x: c.x, z: c.z, rot: c.rot };
+            chefDisplay.set(c.id, disp);
+          } else {
+            disp.x += (c.x - disp.x) * hostGuestBlend;
+            disp.z += (c.z - disp.z) * hostGuestBlend;
+            let diff = c.rot - disp.rot;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            disp.rot += diff * hostGuestBlend;
+          }
+          renderX = disp.x;
+          renderZ = disp.z;
+          renderRot = disp.rot;
+        }
       } else {
-        // Dead reckoning / velocity extrapolation for remote players (clamped max 120ms)
-        const targetX = c.x + (c.vx || 0) * extDt;
-        const targetZ = c.z + (c.vz || 0) * extDt;
+        // Guest viewing remote chefs: per-chef pose timer + velocity extrapolation (clamped max 180ms)
+        const poseAt = chefPoseAt.get(c.id) || now;
+        const extDt = isOnline ? Math.min(0.18, Math.max(0, (now - poseAt) / 1000)) : 0;
+        const targetX = c.chopping ? c.x : c.x + (c.vx || 0) * extDt;
+        const targetZ = c.chopping ? c.z : c.z + (c.vz || 0) * extDt;
         let disp = chefDisplay.get(c.id);
         if (!disp || Math.hypot(targetX - disp.x, targetZ - disp.z) > 4.0) {
           disp = { x: targetX, z: targetZ, rot: c.rot };
           chefDisplay.set(c.id, disp);
         } else {
-          disp.x += (targetX - disp.x) * interpBlend;
-          disp.z += (targetZ - disp.z) * interpBlend;
+          disp.x += (targetX - disp.x) * remoteBlend;
+          disp.z += (targetZ - disp.z) * remoteBlend;
           let diff = c.rot - disp.rot;
           while (diff > Math.PI) diff -= Math.PI * 2;
           while (diff < -Math.PI) diff += Math.PI * 2;
-          disp.rot += diff * interpBlend;
+          disp.rot += diff * remoteBlend;
         }
         renderX = disp.x;
         renderZ = disp.z;
         renderRot = disp.rot;
       }
 
-      const renderChef = { ...c, x: renderX, z: renderZ, rot: renderRot, speed: renderSpeed, dashTimer: renderDash };
-      displayChefs.push(renderChef);
-      cm.update(renderChef, dt, c.id === myId, elapsed, diorama.steelTex);
+      let view = chefRenderViews.get(c.id);
+      if (!view) {
+        view = { id: c.id };
+        chefRenderViews.set(c.id, view);
+      }
+      view.name = c.name;
+      view.color = c.color;
+      view.chefStyle = c.chefStyle;
+      view.x = renderX;
+      view.z = renderZ;
+      view.rot = renderRot;
+      view.speed = renderSpeed;
+      view.dashTimer = renderDash;
+      view.heldItem = c.heldItem;
+      view.targetTileIndex = renderTargetTile;
+      view.chopping = renderChopping;
+      view.washing = c.washing;
+      view.spraying = c.spraying;
+      view.actionAnim = c.actionAnim;
+      view.throwAnim = c.throwAnim;
+
+      displayChefs.push(view);
+      cm.update(view, dt, c.id === myId, elapsed, diorama.steelTex);
       if (c.spraying) fx.burstFoam(renderX, renderZ, renderRot);
-    });
+    }
+
+    // Guest-side 60 FPS local chop progress prediction (capped slightly above authoritative 4 Hz value)
+    if (isGuest && screenState === 'play' && latestSnapshot.tiles) {
+      for (let i = 0; i < displayChefs.length; i++) {
+        const dc = displayChefs[i];
+        if (!dc.chopping || dc.targetTileIndex < 0) continue;
+        const dyn = latestSnapshot.tiles.find((t) => t.i === dc.targetTileIndex);
+        const item = dyn?.item;
+        if (!item || item.kind !== 'ingredient' || item.state !== 'raw') continue;
+        const def = INGREDIENTS[item.type];
+        if (!def?.choppable || !def.chopTime) continue;
+        let rec = localChopProgress.get(dc.targetTileIndex);
+        if (!rec) {
+          rec = { authVal: item.chopProgress || 0, visVal: item.chopProgress || 0 };
+          localChopProgress.set(dc.targetTileIndex, rec);
+        }
+        const ceiling = Math.min(0.99, rec.authVal + 0.26);
+        rec.visVal = Math.min(ceiling, rec.visVal + dt / def.chopTime);
+      }
+    }
+
     for (const [id, cm] of chefMeshes.entries()) {
       if (!liveIds.has(id)) {
         scene.remove(cm.root);
         chefMeshes.delete(id);
         chefDisplay.delete(id);
+        chefPoseAt.delete(id);
+        chefRenderViews.delete(id);
       }
+    }
+
+    diorama.syncSnapshot(latestSnapshot, screenState === 'play' ? targetIdx : -1, elapsed, displayChefs);
+    if (latestSnapshot !== lastDynamicSnapRef || projectileMeshes.size > 0) {
+      lastDynamicSnapRef = latestSnapshot;
+      syncDynamicItems(latestSnapshot);
     }
 
     // Ambient cooking steam & fire smoke
@@ -718,7 +988,14 @@ function animate(now) {
     const customerBubbles = customerQueue.sync(latestSnapshot.orders, dt, elapsed);
 
     if (screenState === 'play') {
-      hud.updatePlayHud({ ...latestSnapshot, chefs: displayChefs }, parsedGrid.tiles, projectToScreen, customerBubbles);
+      hud.updatePlayHud(
+        latestSnapshot,
+        parsedGrid.tiles,
+        projectToScreen,
+        customerBubbles,
+        displayChefs,
+        isGuest ? localChopProgress : null
+      );
     }
   } else if (diorama) {
     diorama.syncSnapshot(null, -1, elapsed);

@@ -42,7 +42,8 @@ export function createHud(root, actions) {
   let livePingMs = null;
   let busyConnect = false;
 
-  const popups = []; // { x, y, z, text, color, born }
+  const popups = []; // { id, x, y, z, text, color, born }
+  let nextPopupId = 1;
 
   // Persistent DOM containers during gameplay for silky 60fps updates
   const screenLayer = document.createElement('div');
@@ -86,7 +87,7 @@ export function createHud(root, actions) {
   }
 
   function addPopup(x, z, text, color = '#fde047') {
-    popups.push({ x, y: 2.1, z, text, color, born: performance.now() });
+    popups.push({ id: nextPopupId++, x, y: 2.1, z, text, color, born: performance.now() });
   }
 
   function showCustomerBurst(text, color = '#fde047') {
@@ -121,7 +122,15 @@ export function createHud(root, actions) {
 
   function formatConnBadge() {
     const pingPart = livePingMs != null ? ` • ${livePingMs}ms` : '';
-    return `${transportLabel}${pingPart}`;
+    const icon =
+      transportLabel === 'WebRTC P2P'
+        ? '🟢 '
+        : transportLabel === 'Supabase WSS'
+          ? '🟡 '
+          : transportLabel === 'Server WS'
+            ? '🔵 '
+            : '';
+    return `${icon}${transportLabel}${pingPart}`;
   }
 
   function updateTransport(label, ping) {
@@ -396,10 +405,18 @@ export function createHud(root, actions) {
       qualityBtn: screenLayer.querySelector('#btn-quality'),
       muteBtn: screenLayer.querySelector('#btn-mute'),
       lastOrderSig: '',
+      orderCards: new Map(),
+      lastOrderBarAt: 0,
       lastTutText: '',
+      lastTutVisible: false,
       lastScore: -1,
+      lastCombo: -1,
       lastTimerText: '',
-      lastWorldHtml: '',
+      lastTimerDash: '',
+      lastTimerColor: '',
+      lastTimerPanic: false,
+      worldPool: new Map(),
+      worldSeen: new Set(),
       lastWorldAt: 0,
     };
 
@@ -496,56 +513,153 @@ export function createHud(root, actions) {
     else if (screen === 'gameover' && lastSnap) renderGameOver(lastSnap);
   }
 
-  function updatePlayHud(snap, parsedTiles, projectFn, customerBubbles = []) {
+  function getOrCreateWorldNode(key, kind) {
+    let rec = hudRefs.worldPool.get(key);
+    if (rec && rec.kind === kind) return rec;
+    if (rec) {
+      rec.anchor.remove();
+      hudRefs.worldPool.delete(key);
+    }
+
+    const anchor = document.createElement('div');
+    anchor.className = 'w-anchor';
+    const el = document.createElement('div');
+    let fillEl = null;
+
+    if (kind === 'progress') {
+      el.className = 'w-progress';
+      fillEl = document.createElement('div');
+      el.appendChild(fillEl);
+    } else if (kind === 'tag') {
+      el.className = 'w-tag';
+    } else if (kind === 'alert') {
+      el.className = 'w-alert';
+    } else if (kind === 'bubble') {
+      el.className = 'cust-bubble';
+    } else if (kind === 'popup') {
+      el.className = 'score-popup';
+    }
+
+    anchor.appendChild(el);
+    worldLayer.appendChild(anchor);
+    rec = {
+      kind,
+      anchor,
+      el,
+      fillEl,
+      lastX: NaN,
+      lastY: NaN,
+      lastW: '',
+      lastBg: '',
+      lastText: '',
+      lastColor: '',
+      lastClass: el.className,
+    };
+    hudRefs.worldPool.set(key, rec);
+    return rec;
+  }
+
+  function placeWorldAnchor(rec, x, y) {
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    if (rx !== rec.lastX || ry !== rec.lastY) {
+      rec.lastX = rx;
+      rec.lastY = ry;
+      rec.anchor.style.transform = `translate3d(${rx}px,${ry}px,0)`;
+    }
+  }
+
+  function updatePlayHud(snap, parsedTiles, projectFn, customerBubbles = [], displayChefs = null, chopOverrides = null) {
     if (screen !== 'play' || !hudRefs || !snap) return;
+    const now = performance.now();
 
     // Score & Combo (skip redundant DOM writes)
     if (snap.score !== hudRefs.lastScore) {
       hudRefs.lastScore = snap.score;
       hudRefs.scoreVal.textContent = String(snap.score);
     }
-    if (snap.combo >= 2) {
-      hudRefs.comboEl.style.display = 'inline-block';
-      hudRefs.comboEl.textContent = `x${snap.combo} 🔥`;
-    } else {
-      hudRefs.comboEl.style.display = 'none';
+    const comboKey = snap.combo >= 2 ? snap.combo : 0;
+    if (comboKey !== hudRefs.lastCombo) {
+      hudRefs.lastCombo = comboKey;
+      if (comboKey >= 2) {
+        hudRefs.comboEl.style.display = 'inline-block';
+        hudRefs.comboEl.textContent = `x${comboKey} 🔥`;
+      } else {
+        hudRefs.comboEl.style.display = 'none';
+      }
     }
 
-    // Timer circle (or Tutorial progress indicator!)
+    // Timer circle (or Tutorial progress indicator!) — only mutate DOM on change
     if (snap.isTutorial && snap.tutorialGuide) {
       const g = snap.tutorialGuide;
       const prog = g.totalCount > 0 ? g.doneCount / g.totalCount : 1;
-      hudRefs.timerText.textContent = `${g.doneCount}/${g.totalCount}`;
-      hudRefs.timerRing.setAttribute('stroke-dashoffset', String(264 * (1 - prog)));
-      hudRefs.timerRing.setAttribute('stroke', '#38bdf8');
-      hudRefs.timerEl.classList.remove('panic');
+      const nextText = `${g.doneCount}/${g.totalCount}`;
+      const nextDash = String(Math.round(264 * (1 - prog) * 10) / 10);
+      if (nextText !== hudRefs.lastTimerText) {
+        hudRefs.lastTimerText = nextText;
+        hudRefs.timerText.textContent = nextText;
+      }
+      if (nextDash !== hudRefs.lastTimerDash) {
+        hudRefs.lastTimerDash = nextDash;
+        hudRefs.timerRing.setAttribute('stroke-dashoffset', nextDash);
+      }
+      if (hudRefs.lastTimerColor !== '#38bdf8') {
+        hudRefs.lastTimerColor = '#38bdf8';
+        hudRefs.timerRing.setAttribute('stroke', '#38bdf8');
+      }
+      if (hudRefs.lastTimerPanic) {
+        hudRefs.lastTimerPanic = false;
+        hudRefs.timerEl.classList.remove('panic');
+      }
 
       const tutSig = `${g.doneCount}|${g.recipeName}|${g.stepText}`;
+      if (!hudRefs.lastTutVisible) {
+        hudRefs.lastTutVisible = true;
+        hudRefs.tutorialEl.style.display = 'flex';
+      }
       if (tutSig !== hudRefs.lastTutText) {
         hudRefs.lastTutText = tutSig;
-        hudRefs.tutorialEl.style.display = 'flex';
         hudRefs.tutorialEl.innerHTML = `
           <div class="tut-head">🎓 TUTORIAL (${g.doneCount + 1}/${g.totalCount}) • <span>${esc(g.recipeName)}</span></div>
           <div class="tut-body">${esc(g.stepText)}</div>
         `;
       }
     } else {
-      hudRefs.tutorialEl.style.display = 'none';
+      if (hudRefs.lastTutVisible) {
+        hudRefs.lastTutVisible = false;
+        hudRefs.tutorialEl.style.display = 'none';
+      }
       const secs = Math.ceil(snap.timeLeft);
       const mins = Math.floor(secs / 60);
       const rem = secs % 60;
-      hudRefs.timerText.textContent = `${mins}:${String(rem).padStart(2, '0')}`;
+      const nextText = `${mins}:${String(rem).padStart(2, '0')}`;
+      if (nextText !== hudRefs.lastTimerText) {
+        hudRefs.lastTimerText = nextText;
+        hudRefs.timerText.textContent = nextText;
+      }
       const totalDur = (LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0]).duration;
       const ratio = Math.max(0, Math.min(1, snap.timeLeft / totalDur));
-      hudRefs.timerRing.setAttribute('stroke-dashoffset', String(264 * (1 - ratio)));
+      const nextDash = String(Math.round(264 * (1 - ratio) * 4) / 4);
+      if (nextDash !== hudRefs.lastTimerDash) {
+        hudRefs.lastTimerDash = nextDash;
+        hudRefs.timerRing.setAttribute('stroke-dashoffset', nextDash);
+      }
       const ringCol = snap.timeLeft <= 30 ? '#ef4444' : snap.timeLeft <= 60 ? '#fbbf24' : '#34d399';
-      hudRefs.timerRing.setAttribute('stroke', ringCol);
-      hudRefs.timerEl.classList.toggle('panic', snap.timeLeft <= 30);
+      if (ringCol !== hudRefs.lastTimerColor) {
+        hudRefs.lastTimerColor = ringCol;
+        hudRefs.timerRing.setAttribute('stroke', ringCol);
+      }
+      const isPanic = snap.timeLeft <= 30;
+      if (isPanic !== hudRefs.lastTimerPanic) {
+        hudRefs.lastTimerPanic = isPanic;
+        hudRefs.timerEl.classList.toggle('panic', isPanic);
+      }
     }
 
-    // Order tickets with cartoon customer avatars & mood expressions
+    // Order tickets with cartoon customer avatars & cached DOM references (zero per-frame querySelector!)
     const sig = snap.orders.map((o) => o.id).join(',');
-    if (sig !== hudRefs.lastOrderSig) {
+    const orderListChanged = sig !== hudRefs.lastOrderSig;
+    if (orderListChanged) {
       hudRefs.lastOrderSig = sig;
       hudRefs.ordersEl.innerHTML = snap.orders
         .map((o) => {
@@ -561,7 +675,7 @@ export function createHud(root, actions) {
               <div class="customer-avatar mood-${mood}" title="${esc(customer.name)}">
                 ${renderCustomerSvg(customer, mood)}
               </div>
-              <div class="order-timer-bar"><div class="order-timer-fill" style="width:${pct * 100}%;background:#10b981;"></div></div>
+              <div class="order-timer-bar"><div class="order-timer-fill" style="width:${(pct * 100).toFixed(1)}%;background:#10b981;"></div></div>
               <div class="order-head">
                 <div class="order-title">${esc(o.name)}</div>
                 <div class="order-pts" style="background:${grad};">+${o.points}</div>
@@ -571,73 +685,193 @@ export function createHud(root, actions) {
           `;
         })
         .join('');
+
+      hudRefs.orderCards.clear();
+      const cardNodes = hudRefs.ordersEl.querySelectorAll('.order-ticket');
+      for (let i = 0; i < cardNodes.length; i++) {
+        const card = cardNodes[i];
+        const oid = Number(card.dataset.oid);
+        hudRefs.orderCards.set(oid, {
+          card,
+          fill: card.querySelector('.order-timer-fill'),
+          avatar: card.querySelector('.customer-avatar'),
+          lastPctStep: -1,
+          lastCol: '',
+          lastMood: card.dataset.mood || '',
+          lastUrgent: false,
+        });
+      }
     }
-    for (const o of snap.orders) {
-      const card = hudRefs.ordersEl.querySelector(`[data-oid="${o.id}"]`);
-      if (!card) continue;
-      const pct = Math.max(0, Math.min(1, o.timeLeft / o.timeLimit));
-      const mood = getMoodFromRatio(pct);
-      const fill = card.querySelector('.order-timer-fill');
-      fill.style.width = `${pct * 100}%`;
-      fill.style.backgroundColor = mood === 'angry' ? '#ef4444' : mood === 'impatient' ? '#f59e0b' : '#10b981';
-      card.classList.toggle('urgent', mood === 'angry');
-      if (card.dataset.mood !== mood) {
-        card.dataset.mood = mood;
-        const avatar = card.querySelector('.customer-avatar');
-        if (avatar) {
-          avatar.className = `customer-avatar mood-${mood}`;
-          avatar.innerHTML = renderCustomerSvg(getCustomerForOrder(o.id), mood);
+
+    // Throttle order bar updates to ~10 Hz (immediately on order list change)
+    if (orderListChanged || now - hudRefs.lastOrderBarAt >= 100) {
+      hudRefs.lastOrderBarAt = now;
+      for (let i = 0; i < snap.orders.length; i++) {
+        const o = snap.orders[i];
+        const rec = hudRefs.orderCards.get(o.id);
+        if (!rec) continue;
+        const pct = Math.max(0, Math.min(1, o.timeLeft / o.timeLimit));
+        const pctStep = Math.round(pct * 200);
+        const mood = getMoodFromRatio(pct);
+        const col = mood === 'angry' ? '#ef4444' : mood === 'impatient' ? '#f59e0b' : '#10b981';
+        if (pctStep !== rec.lastPctStep) {
+          rec.lastPctStep = pctStep;
+          rec.fill.style.width = `${(pctStep * 0.5).toFixed(1)}%`;
+        }
+        if (col !== rec.lastCol) {
+          rec.lastCol = col;
+          rec.fill.style.backgroundColor = col;
+        }
+        const urgent = mood === 'angry';
+        if (urgent !== rec.lastUrgent) {
+          rec.lastUrgent = urgent;
+          rec.card.classList.toggle('urgent', urgent);
+        }
+        if (rec.lastMood !== mood) {
+          rec.lastMood = mood;
+          rec.card.dataset.mood = mood;
+          if (rec.avatar) {
+            rec.avatar.className = `customer-avatar mood-${mood}`;
+            rec.avatar.innerHTML = renderCustomerSvg(getCustomerForOrder(o.id), mood);
+          }
         }
       }
     }
 
-    // 3D Projected World Overlays — throttled to ~28 FPS + diffed to avoid 60fps DOM thrash
-    const now = performance.now();
-    if (now - hudRefs.lastWorldAt < 36) return;
+    // 3D Projected World Overlays — pooled persistent DOM elements moved via GPU translate3d
+    if (now - hudRefs.lastWorldAt < 20) return;
     hudRefs.lastWorldAt = now;
 
-    const nodes = [];
+    const seen = hudRefs.worldSeen;
+    seen.clear();
+
     if (snap.tiles && parsedTiles) {
-      for (const dt of snap.tiles) {
+      for (let i = 0; i < snap.tiles.length; i++) {
+        const dt = snap.tiles[i];
         const tile = parsedTiles[dt.i];
         if (!tile) continue;
         const item = dt.item;
 
         if (dt.fire > 0) {
           const pt = projectFn(tile.x, 2.35, tile.z);
-          if (pt) nodes.push(`<div class="w-alert" style="left:${pt.x}px;top:${pt.y}px;">🔥!</div>`);
+          if (pt) {
+            const key = `fire:${dt.i}`;
+            seen.add(key);
+            const rec = getOrCreateWorldNode(key, 'alert');
+            placeWorldAnchor(rec, pt.x, pt.y);
+            if (rec.lastText !== '🔥!') {
+              rec.lastText = '🔥!';
+              rec.el.textContent = '🔥!';
+            }
+          }
           continue;
         }
 
         if (!item) continue;
-        // Chopping progress
-        if (item.kind === 'ingredient' && item.chopProgress > 0 && item.chopProgress < 1) {
-          const pt = projectFn(tile.x, 1.85, tile.z);
-          if (pt) {
-            nodes.push(`<div class="w-progress" style="left:${pt.x}px;top:${pt.y}px;"><div style="width:${item.chopProgress * 100}%;background:linear-gradient(90deg,#fbbf24,#22c55e);"></div></div>`);
+
+        // Chopping progress (uses smooth local Guest prediction override when available!)
+        if (item.kind === 'ingredient' && item.state === 'raw') {
+          const ov = chopOverrides ? chopOverrides.get(dt.i) : null;
+          const prog = ov ? ov.visVal : item.chopProgress;
+          if (prog > 0 && prog < 1) {
+            const pt = projectFn(tile.x, 1.85, tile.z);
+            if (pt) {
+              const key = `chop:${dt.i}`;
+              seen.add(key);
+              const rec = getOrCreateWorldNode(key, 'progress');
+              placeWorldAnchor(rec, pt.x, pt.y);
+              const wStr = `${Math.round(prog * 1000) / 10}%`;
+              if (rec.lastW !== wStr) {
+                rec.lastW = wStr;
+                rec.fillEl.style.width = wStr;
+              }
+              const bg = 'linear-gradient(90deg,#fbbf24,#22c55e)';
+              if (rec.lastBg !== bg) {
+                rec.lastBg = bg;
+                rec.fillEl.style.background = bg;
+              }
+            }
           }
         }
+
         // Washing progress
         if (item.kind === 'plate' && item.dirty && item.washProgress > 0 && item.washProgress < 1) {
           const pt = projectFn(tile.x, 1.85, tile.z);
           if (pt) {
-            nodes.push(`<div class="w-progress" style="left:${pt.x}px;top:${pt.y}px;"><div style="width:${item.washProgress * 100}%;background:linear-gradient(90deg,#38bdf8,#34d399);"></div></div>`);
+            const key = `wash:${dt.i}`;
+            seen.add(key);
+            const rec = getOrCreateWorldNode(key, 'progress');
+            placeWorldAnchor(rec, pt.x, pt.y);
+            const wStr = `${Math.round(item.washProgress * 1000) / 10}%`;
+            if (rec.lastW !== wStr) {
+              rec.lastW = wStr;
+              rec.fillEl.style.width = wStr;
+            }
+            const bg = 'linear-gradient(90deg,#38bdf8,#34d399)';
+            if (rec.lastBg !== bg) {
+              rec.lastBg = bg;
+              rec.fillEl.style.background = bg;
+            }
           }
         }
+
         // Cooking / Burning progress
         if ((item.kind === 'pot' || item.kind === 'pan') && item.ingredients.length > 0 && !item.burned) {
           const pt = projectFn(tile.x, 2.05, tile.z);
           if (pt) {
             if (item.cookProgress < 1) {
-              nodes.push(`<div class="w-progress" style="left:${pt.x}px;top:${pt.y}px;"><div style="width:${item.cookProgress * 100}%;background:linear-gradient(90deg,#f59e0b,#22c55e);"></div></div>`);
+              const key = `cook:${dt.i}`;
+              seen.add(key);
+              const rec = getOrCreateWorldNode(key, 'progress');
+              placeWorldAnchor(rec, pt.x, pt.y);
+              const wStr = `${Math.round(item.cookProgress * 1000) / 10}%`;
+              if (rec.lastW !== wStr) {
+                rec.lastW = wStr;
+                rec.fillEl.style.width = wStr;
+              }
+              const bg = 'linear-gradient(90deg,#f59e0b,#22c55e)';
+              if (rec.lastBg !== bg) {
+                rec.lastBg = bg;
+                rec.fillEl.style.background = bg;
+              }
             } else if (item.burnProgress > 0.05) {
-              const col = item.burnProgress > 0.45 ? '#ef4444' : '#fbbf24';
-              nodes.push(`<div class="w-progress" style="left:${pt.x}px;top:${pt.y}px;"><div style="width:${item.burnProgress * 100}%;background:${col};"></div></div>`);
+              const key = `burn:${dt.i}`;
+              seen.add(key);
+              const rec = getOrCreateWorldNode(key, 'progress');
+              placeWorldAnchor(rec, pt.x, pt.y);
+              const wStr = `${Math.round(item.burnProgress * 1000) / 10}%`;
+              if (rec.lastW !== wStr) {
+                rec.lastW = wStr;
+                rec.fillEl.style.width = wStr;
+              }
+              const bg = item.burnProgress > 0.45 ? '#ef4444' : '#fbbf24';
+              if (rec.lastBg !== bg) {
+                rec.lastBg = bg;
+                rec.fillEl.style.background = bg;
+              }
               if (item.burnProgress > 0.45) {
-                nodes.push(`<div class="w-alert" style="left:${pt.x}px;top:${pt.y - 12}px;">⚠️</div>`);
+                const wKey = `warn:${dt.i}`;
+                seen.add(wKey);
+                const wRec = getOrCreateWorldNode(wKey, 'alert');
+                placeWorldAnchor(wRec, pt.x, pt.y - 12);
+                if (wRec.lastText !== '⚠️') {
+                  wRec.lastText = '⚠️';
+                  wRec.el.textContent = '⚠️';
+                }
               }
             } else {
-              nodes.push(`<div class="w-tag" style="left:${pt.x}px;top:${pt.y}px;color:#4ade80;">SIAP!</div>`);
+              const key = `ready:${dt.i}`;
+              seen.add(key);
+              const rec = getOrCreateWorldNode(key, 'tag');
+              placeWorldAnchor(rec, pt.x, pt.y);
+              if (rec.lastText !== 'SIAP!') {
+                rec.lastText = 'SIAP!';
+                rec.el.textContent = 'SIAP!';
+              }
+              if (rec.lastColor !== '#4ade80') {
+                rec.lastColor = '#4ade80';
+                rec.el.style.color = '#4ade80';
+              }
             }
           }
         }
@@ -645,22 +879,49 @@ export function createHud(root, actions) {
     }
 
     // 3D Customer speech bubbles outside serving window
-    for (const b of customerBubbles) {
+    for (let i = 0; i < customerBubbles.length; i++) {
+      const b = customerBubbles[i];
       const pt = projectFn(b.x, b.y, b.z);
       if (pt) {
-        nodes.push(`<div class="cust-bubble mood-${b.mood}" style="left:${pt.x}px;top:${pt.y}px;">${KIND_EMOJI[b.kind] || '🍽️'}</div>`);
+        const key = `cust:${b.orderId ?? i}`;
+        seen.add(key);
+        const rec = getOrCreateWorldNode(key, 'bubble');
+        placeWorldAnchor(rec, pt.x, pt.y);
+        const cls = `cust-bubble mood-${b.mood}`;
+        if (rec.lastClass !== cls) {
+          rec.lastClass = cls;
+          rec.el.className = cls;
+        }
+        const emoji = KIND_EMOJI[b.kind] || '🍽️';
+        if (rec.lastText !== emoji) {
+          rec.lastText = emoji;
+          rec.el.textContent = emoji;
+        }
       }
     }
 
-    // Player name tags
-    for (const c of snap.chefs) {
+    // Player name tags (reads smooth displayChefs directly)
+    const chefsList = displayChefs || snap.chefs;
+    for (let i = 0; i < chefsList.length; i++) {
+      const c = chefsList[i];
       const pt = projectFn(c.x, 2.38, c.z);
       if (pt) {
-        nodes.push(`<div class="w-tag" style="left:${pt.x}px;top:${pt.y}px;color:${c.color};">${esc(c.name)}</div>`);
+        const key = `chef:${c.id}`;
+        seen.add(key);
+        const rec = getOrCreateWorldNode(key, 'tag');
+        placeWorldAnchor(rec, pt.x, pt.y);
+        if (rec.lastText !== c.name) {
+          rec.lastText = c.name;
+          rec.el.textContent = c.name;
+        }
+        if (rec.lastColor !== c.color) {
+          rec.lastColor = c.color;
+          rec.el.style.color = c.color;
+        }
       }
     }
 
-    // Floating score popups
+    // Floating score popups (stable IDs prevent CSS floatUp animation from restarting!)
     for (let i = popups.length - 1; i >= 0; i--) {
       const p = popups[i];
       const age = (now - p.born) / 1150;
@@ -670,14 +931,27 @@ export function createHud(root, actions) {
       }
       const pt = projectFn(p.x, p.y, p.z);
       if (pt) {
-        nodes.push(`<div class="score-popup" style="left:${Math.round(pt.x)}px;top:${Math.round(pt.y)}px;color:${p.color};">${esc(p.text)}</div>`);
+        const key = `pop:${p.id}`;
+        seen.add(key);
+        const rec = getOrCreateWorldNode(key, 'popup');
+        placeWorldAnchor(rec, pt.x, pt.y);
+        if (rec.lastText !== p.text) {
+          rec.lastText = p.text;
+          rec.el.textContent = p.text;
+        }
+        if (rec.lastColor !== p.color) {
+          rec.lastColor = p.color;
+          rec.el.style.color = p.color;
+        }
       }
     }
 
-    const nextWorldHtml = nodes.join('');
-    if (nextWorldHtml !== hudRefs.lastWorldHtml) {
-      hudRefs.lastWorldHtml = nextWorldHtml;
-      worldLayer.innerHTML = nextWorldHtml;
+    // Remove expired world overlay nodes
+    for (const [key, rec] of hudRefs.worldPool.entries()) {
+      if (!seen.has(key)) {
+        rec.anchor.remove();
+        hudRefs.worldPool.delete(key);
+      }
     }
   }
 
