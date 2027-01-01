@@ -110,8 +110,9 @@ if (!CHEF_IDS.includes(chosenChefStyle)) chosenChefStyle = CHEF_IDS[0];
 let parsedGrid = null;
 let diorama = null;
 const chefMeshes = new Map();
-const chefDisplay = new Map(); // smooth 60fps interpolation & dead-reckoning for remote chefs
+const chefDisplay = new Map(); // smooth 60fps display state for remote chefs
 const chefPoseAt = new Map(); // per-chef timestamp of latest pose update
+const chefPoseBuffers = new Map(); // chefId -> [{ t, x, z, vx, vz, rot, chopping, washing }] for 2-point interpolation
 const chefRenderViews = new Map(); // reusable render view objects (zero per-frame spread)
 const displayChefs = [];
 const remoteForSep = [];
@@ -143,6 +144,7 @@ function loadStageScene(levelId, difficulty = currentDifficulty) {
   chefMeshes.clear();
   chefDisplay.clear();
   chefPoseAt.clear();
+  chefPoseBuffers.clear();
   chefRenderViews.clear();
   localChopProgress.clear();
   localWashProgress.clear();
@@ -322,6 +324,84 @@ function createPowerUpMesh(type) {
   return g;
 }
 
+function pushPoseSample(chefId, c, nowMs) {
+  let buf = chefPoseBuffers.get(chefId);
+  if (!buf) {
+    buf = [];
+    chefPoseBuffers.set(chefId, buf);
+  }
+  const last = buf[buf.length - 1];
+  if (last && nowMs - last.t < 4) {
+    last.x = c.x;
+    last.z = c.z;
+    last.vx = c.vx || 0;
+    last.vz = c.vz || 0;
+    last.rot = c.rot || 0;
+    last.chopping = Boolean(c.chopping);
+    last.washing = Boolean(c.washing);
+    return;
+  }
+  buf.push({
+    t: nowMs,
+    x: c.x,
+    z: c.z,
+    vx: c.vx || 0,
+    vz: c.vz || 0,
+    rot: c.rot || 0,
+    chopping: Boolean(c.chopping),
+    washing: Boolean(c.washing),
+  });
+  if (buf.length > 8) buf.shift();
+}
+
+function getAdaptiveInterpDelayMs() {
+  const transport = net.getTransportLabel();
+  const base = transport === 'Supabase WSS' ? 105 : 62;
+  const ping = net.getPingMs() || 0;
+  const jitter = net.getJitterMs?.() || 0;
+  const extra = Math.min(75, jitter * 1.4 + Math.max(0, (ping - 40) * 0.25));
+  return Math.max(55, Math.min(160, base + extra));
+}
+
+function samplePoseBuffer(chefId, renderTimeMs, fallback) {
+  const buf = chefPoseBuffers.get(chefId);
+  if (!buf || buf.length === 0) {
+    return { x: fallback.x, z: fallback.z, rot: fallback.rot || 0 };
+  }
+  if (buf.length === 1 || renderTimeMs <= buf[0].t) {
+    const s = buf[0];
+    return { x: s.x, z: s.z, rot: s.rot };
+  }
+  // 2-Point Linear Interpolation between real received poses
+  for (let i = buf.length - 2; i >= 0; i--) {
+    const a = buf[i];
+    const b = buf[i + 1];
+    if (renderTimeMs >= a.t && renderTimeMs <= b.t) {
+      const span = Math.max(1, b.t - a.t);
+      const u = (renderTimeMs - a.t) / span;
+      let diff = b.rot - a.rot;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      return {
+        x: a.x + (b.x - a.x) * u,
+        z: a.z + (b.z - a.z) * u,
+        rot: a.rot + diff * u,
+      };
+    }
+  }
+  // Mild bounded extrapolation (<= 120ms) if newest packet hasn't arrived yet
+  const last = buf[buf.length - 1];
+  const extSec = Math.min(0.12, Math.max(0, (renderTimeMs - last.t) / 1000));
+  if (last.chopping || last.washing) {
+    return { x: last.x, z: last.z, rot: last.rot };
+  }
+  return {
+    x: last.x + last.vx * extSec,
+    z: last.z + last.vz * extSec,
+    rot: last.rot,
+  };
+}
+
 function reconcileLocalChef(authChef, now = performance.now()) {
   if (!authChef) return;
   if (!predictedLocalChef || predictedLocalChef.id !== authChef.id) {
@@ -417,9 +497,29 @@ function reconcileLocalChef(authChef, now = performance.now()) {
   predictedLocalChef.chopping = false;
   predictedLocalChef.washing = false;
 
-  // Client-authoritative movement: do NOT tug local prediction during normal motion!
-  // Only snap on huge divergence (>3.5 units, e.g. reset/rejected jump) or glide gently if idle drift persists >500ms.
+  // Latency-Weighted Reconciliation:
+  // Normal open-floor motion stays client-authoritative (zero rubber-band).
+  // When local player has HIGHER latency than a nearby partner or idle drift persists,
+  // smoothly absorb correction via decaying visualOffset so lower-latency players stay undisturbed!
+  const myLat = net.getPingMs() || authChef.latencyMs || 0;
+  predictedLocalChef.latencyMs = myLat;
+
+  let nearLowerLatencyPartner = false;
+  if (latestSnapshot?.chefs) {
+    for (let i = 0; i < latestSnapshot.chefs.length; i++) {
+      const other = latestSnapshot.chefs[i];
+      if (!other || other.id === authChef.id) continue;
+      const otherLat = other.latencyMs || 0;
+      const dist = Math.hypot(other.x - predictedLocalChef.x, other.z - predictedLocalChef.z);
+      if (dist < 2.2 && myLat > otherLat + 25) {
+        nearLowerLatencyPartner = true;
+        break;
+      }
+    }
+  }
+
   const err = Math.hypot(authChef.x - predictedLocalChef.x, authChef.z - predictedLocalChef.z);
+  const idleWaitMs = myLat > 60 ? 350 : 500;
   if (err > 3.5) {
     predictedLocalChef.x = authChef.x;
     predictedLocalChef.z = authChef.z;
@@ -428,17 +528,24 @@ function reconcileLocalChef(authChef, now = performance.now()) {
     predictedLocalChef.visualOffsetX = 0;
     predictedLocalChef.visualOffsetZ = 0;
     predictedLocalChef.idleDivergeSince = 0;
+  } else if (nearLowerLatencyPartner && err > 0.32) {
+    const dx = (authChef.x - predictedLocalChef.x) * 0.25;
+    const dz = (authChef.z - predictedLocalChef.z) * 0.25;
+    predictedLocalChef.x += dx;
+    predictedLocalChef.z += dz;
+    predictedLocalChef.visualOffsetX -= dx;
+    predictedLocalChef.visualOffsetZ -= dz;
   } else if (err > 0.35 && (predictedLocalChef.speed || 0) < 0.08) {
     if (!predictedLocalChef.idleDivergeSince) {
       predictedLocalChef.idleDivergeSince = now;
-    } else if (now - predictedLocalChef.idleDivergeSince > 500) {
+    } else if (now - predictedLocalChef.idleDivergeSince > idleWaitMs) {
       const dx = (authChef.x - predictedLocalChef.x) * 0.35;
       const dz = (authChef.z - predictedLocalChef.z) * 0.35;
       predictedLocalChef.x += dx;
       predictedLocalChef.z += dz;
       predictedLocalChef.visualOffsetX -= dx;
       predictedLocalChef.visualOffsetZ -= dz;
-      predictedLocalChef.idleDivergeSince = now - 350;
+      predictedLocalChef.idleDivergeSince = now - (idleWaitMs - 150);
     }
   } else {
     predictedLocalChef.idleDivergeSince = 0;
@@ -570,6 +677,7 @@ const net = createClientNet({
       if (!target) continue;
       Object.assign(target, pc);
       chefPoseAt.set(pc.id, now);
+      if (pc.id !== myId) pushPoseSample(pc.id, target, now);
       if (pc.id === myId && isGuest) {
         reconcileLocalChef(pc, now);
       }
@@ -608,7 +716,11 @@ const net = createClientNet({
       }
     } else if (snap.chefs) {
       if (typeof snap.time === 'number') lastPoseSimTime = snap.time;
-      for (const sc of snap.chefs) chefPoseAt.set(sc.id, now);
+      const myId = net.getPlayerId();
+      for (const sc of snap.chefs) {
+        chefPoseAt.set(sc.id, now);
+        if (isGuest && sc.id !== myId) pushPoseSample(sc.id, sc, now);
+      }
     }
 
     latestSnapshot = snap;
@@ -995,7 +1107,7 @@ function animate(now) {
               const disp = chefDisplay.get(oc.id);
               remoteForSep.push(
                 disp
-                  ? { id: oc.id, x: disp.x, z: disp.z, chopping: oc.chopping, washing: oc.washing }
+                  ? { id: oc.id, x: disp.x, z: disp.z, chopping: oc.chopping, washing: oc.washing, latencyMs: oc.latencyMs || 0 }
                   : oc
               );
             }
@@ -1099,19 +1211,17 @@ function animate(now) {
           renderRot = disp.rot;
         }
       } else {
-        // Guest viewing remote chefs: per-chef pose timer + velocity extrapolation (clamped max 180ms)
-        const poseAt = chefPoseAt.get(c.id) || now;
-        const extDt = isOnline ? Math.min(0.18, Math.max(0, (now - poseAt) / 1000)) : 0;
-        const targetX = c.chopping ? c.x : c.x + (c.vx || 0) * extDt;
-        const targetZ = c.chopping ? c.z : c.z + (c.vz || 0) * extDt;
+        // Guest viewing remote chefs: Adaptive 2-Point Pose Interpolation Buffer (follows RTT & jitter!)
+        const renderTime = now - getAdaptiveInterpDelayMs();
+        const sampled = samplePoseBuffer(c.id, renderTime, c);
         let disp = chefDisplay.get(c.id);
-        if (!disp || Math.hypot(targetX - disp.x, targetZ - disp.z) > 4.0) {
-          disp = { x: targetX, z: targetZ, rot: c.rot };
+        if (!disp || Math.hypot(sampled.x - disp.x, sampled.z - disp.z) > 4.0) {
+          disp = { x: sampled.x, z: sampled.z, rot: sampled.rot };
           chefDisplay.set(c.id, disp);
         } else {
-          disp.x += (targetX - disp.x) * remoteBlend;
-          disp.z += (targetZ - disp.z) * remoteBlend;
-          let diff = c.rot - disp.rot;
+          disp.x += (sampled.x - disp.x) * remoteBlend;
+          disp.z += (sampled.z - disp.z) * remoteBlend;
+          let diff = sampled.rot - disp.rot;
           while (diff > Math.PI) diff -= Math.PI * 2;
           while (diff < -Math.PI) diff += Math.PI * 2;
           disp.rot += diff * remoteBlend;
@@ -1259,6 +1369,7 @@ function animate(now) {
         chefMeshes.delete(id);
         chefDisplay.delete(id);
         chefPoseAt.delete(id);
+        chefPoseBuffers.delete(id);
         chefRenderViews.delete(id);
       }
     }

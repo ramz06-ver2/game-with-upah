@@ -135,6 +135,13 @@ export function stepChefMotion(chef, dt, tiles, cols, rows) {
   resolveChefCollisions(chef, tiles, cols, rows);
 }
 
+// Latency-weighted collision share: higher-latency chef yields proportionally more overlap; equal latency = 0.5/0.5
+export function computeLatencyPushShare(myLatMs = 0, otherLatMs = 0) {
+  const a = Math.max(0, Number(myLatMs) || 0);
+  const b = Math.max(0, Number(otherLatMs) || 0);
+  return clamp((a + 15) / (a + b + 30), 0.15, 0.85);
+}
+
 // Exported split chef-to-chef separation helper for Guest Client-Side Prediction
 export function separateChefFromOthers(chef, others, tiles, cols, rows) {
   if (!chef || chef.chopping || chef.washing || !others || others.length === 0) return;
@@ -151,8 +158,10 @@ export function separateChefFromOthers(chef, others, tiles, cols, rows) {
     if (distSq < minDist * minDist && distSq > 1e-8) {
       const d = Math.sqrt(distSq);
       const overlap = minDist - d;
-      // Full push away from immovable chopping/washing chef; 50% split when both mobile
-      const ratio = other.chopping || other.washing ? 1.0 : 0.5;
+      // Full push away from immovable chopping/washing chef; latency-weighted share when both mobile
+      const ratio = other.chopping || other.washing
+        ? 1.0
+        : computeLatencyPushShare(chef.latencyMs, other.latencyMs);
       chef.x += (dx / d) * overlap * ratio;
       chef.z += (dz / d) * overlap * ratio;
       moved = true;
@@ -304,6 +313,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       throwAnim: 0,
       clientCtrlAt: -Infinity,
       clientSeq: -1,
+      latencyMs: 0,
     };
   });
 
@@ -1098,6 +1108,14 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     return true;
   }
 
+  function setChefLatency(chefId, rttMs) {
+    const chef = findChef(chefId);
+    const val = Number(rttMs);
+    if (!chef || !Number.isFinite(val)) return;
+    const clamped = clamp(val, 0, 1500);
+    chef.latencyMs = chef.latencyMs > 0 ? chef.latencyMs * 0.6 + clamped * 0.4 : clamped;
+  }
+
   function setInput(chefId, input) {
     const chef = findChef(chefId);
     if (!chef) return;
@@ -1529,15 +1547,16 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
               resolveCollisions(a);
             }
           } else {
-            const push = overlap * 0.5;
+            const shareA = computeLatencyPushShare(a.latencyMs, b.latencyMs);
+            const shareB = 1 - shareA;
             if (!aRemote) {
-              a.x -= nx * push;
-              a.z -= nz * push;
+              a.x -= nx * overlap * shareA;
+              a.z -= nz * overlap * shareA;
               resolveCollisions(a);
             }
             if (!bRemote) {
-              b.x += nx * push;
-              b.z += nz * push;
+              b.x += nx * overlap * shareB;
+              b.z += nz * overlap * shareB;
               resolveCollisions(b);
             }
           }
@@ -1818,6 +1837,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         socialAnimTimer: +c.socialAnimTimer.toFixed(2),
         speedBoostTimer: +c.speedBoostTimer.toFixed(2),
         sharpKnifeTimer: +c.sharpKnifeTimer.toFixed(2),
+        latencyMs: Math.round(c.latencyMs || 0),
       })),
     };
   }
@@ -1887,6 +1907,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         socialAnimTimer: +c.socialAnimTimer.toFixed(2),
         speedBoostTimer: +c.speedBoostTimer.toFixed(2),
         sharpKnifeTimer: +c.sharpKnifeTimer.toFixed(2),
+        latencyMs: Math.round(c.latencyMs || 0),
       })),
       // Only send dynamic tiles (items, fires, conveyor offset) to keep packets super lean
       tiles: tiles
@@ -1942,6 +1963,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     sim,
     step,
     setInput,
+    setChefLatency,
     applyClientState,
     triggerAction,
     triggerEmote,

@@ -5,6 +5,7 @@ import {
   DEFAULT_CHEF_STYLES,
   EMOTE_COOLDOWN,
   SOCIAL_COOLDOWN,
+  computeLatencyPushShare,
   createKitchenSim,
 } from '../src/shared/kitchenSim.js';
 import { CUSTOMERS } from '../src/client/ui/customers.js';
@@ -415,11 +416,16 @@ console.log('8) Testing Client-Authoritative State Sync, Seq Guard, Teleport Rej
   assert.equal(tp, false, 'Expected impossible teleport jump to be rejected');
   assert.ok(Math.abs(g.x - (initX + 0.4)) < 0.01);
 
-  // Pose packet carries actionAnim & throwAnim
+  // Pose packet carries actionAnim, throwAnim & latencyMs; latency-weighted separation favors lower-ping chef
+  ctrl.setChefLatency('p2', 140);
   const pose = ctrl.getPosePacket();
   assert.equal(typeof pose.chefs[0].actionAnim, 'number');
   assert.equal(typeof pose.chefs[0].throwAnim, 'number');
-  console.log('   OK (applyClientState seq guard, sanity cap & pose packet verified)');
+  assert.equal(pose.chefs[1].latencyMs, 140);
+  assert.equal(computeLatencyPushShare(40, 40), 0.5, 'Equal latency should split 50/50');
+  assert.ok(computeLatencyPushShare(140, 0) > 0.75, 'Higher-latency chef should yield larger overlap share');
+  assert.ok(computeLatencyPushShare(0, 140) < 0.25, 'Lower-latency chef should barely be pushed');
+  console.log('   OK (applyClientState seq guard, sanity cap, latency-weighted separation & pose packet verified)');
 }
 
 console.log('9) Testing Corner Dirty Plate Fix, Strict Washing Lock, Pot 0/3-3/3 & 5.5s Burn Warning...');

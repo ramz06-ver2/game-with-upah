@@ -312,6 +312,14 @@ wss.on('connection', (ws) => {
         break;
       }
 
+      case 'ping_report': {
+        const room = rooms.get(client.roomCode);
+        if (room?.simInstance && typeof msg.pingMs === 'number') {
+          room.simInstance.setChefLatency(client.id, msg.pingMs);
+        }
+        break;
+      }
+
       case 'start_game':
       case 'restart_game': {
         const room = rooms.get(client.roomCode);

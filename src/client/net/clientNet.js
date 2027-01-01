@@ -47,9 +47,35 @@ export function createClientNet(callbacks) {
   // Peer map: peerId -> { pc, fast, reliable, ready, fallbackTimer }
   const peers = new Map();
 
-  // --- Ping / RTT measurement
+  // --- Ping / RTT & Jitter measurement
   let pingTimer = null;
   let pingMs = null;
+  let jitterMs = 0;
+
+  function recordPingSample(sampleMs) {
+    const clean = Math.max(1, Math.round(sampleMs));
+    if (pingMs != null) {
+      const diff = Math.abs(clean - pingMs);
+      jitterMs = Math.round(jitterMs * 0.7 + diff * 0.3);
+    }
+    pingMs = clean;
+    notifyTransportChange();
+    // Report RTT to Host / Server so higher-latency players yield smoothly on conflicts
+    if (mode === 'online_ws') {
+      sendWS({ type: 'ping_report', pingMs: clean });
+    } else if (mode === 'online_rt' && room && room.hostId !== playerId) {
+      const hostPeer = peers.get(room.hostId);
+      if (hostPeer?.ready && hostPeer.reliable?.readyState === 'open') {
+        try {
+          hostPeer.reliable.send(JSON.stringify({ type: 'ping_report', pingMs: clean }));
+          return;
+        } catch {
+          // fallback below
+        }
+      }
+      rtBroadcast('ping_report', { fromId: playerId, pingMs: clean });
+    }
+  }
 
   // --- Smart input deduplication, state reports & throttle
   let lastSendAt = 0;
@@ -109,6 +135,7 @@ export function createClientNet(callbacks) {
       pingTimer = null;
     }
     pingMs = null;
+    jitterMs = 0;
   }
 
   function startPingLoop() {
@@ -179,8 +206,11 @@ export function createClientNet(callbacks) {
         }
       }
     } else if (msg.type === 'pong') {
-      pingMs = Math.max(1, Math.round(performance.now() - msg.ts));
-      notifyTransportChange();
+      recordPingSample(performance.now() - msg.ts);
+    } else if (msg.type === 'ping_report') {
+      if (hostSim && room?.hostId === playerId && typeof msg.pingMs === 'number') {
+        hostSim.setChefLatency(peerId, msg.pingMs);
+      }
     } else if (msg.type === 'pose') {
       if (room?.hostId !== playerId) callbacks.onPose?.(msg.pose);
     } else if (msg.type === 'snapshot') {
@@ -381,8 +411,7 @@ export function createClientNet(callbacks) {
         if (msg.type === 'welcome') {
           playerId = msg.playerId;
         } else if (msg.type === 'pong') {
-          pingMs = Math.max(1, Math.round(performance.now() - msg.ts));
-          notifyTransportChange();
+          recordPingSample(performance.now() - msg.ts);
         } else if (msg.type === 'room_joined') {
           playerId = msg.playerId;
           room = msg.room;
@@ -654,8 +683,13 @@ export function createClientNet(callbacks) {
 
       ch.on('broadcast', { event: 'pong' }, ({ payload }) => {
         if (payload?.targetId === playerId && typeof payload.ts === 'number') {
-          pingMs = Math.max(1, Math.round(performance.now() - payload.ts));
-          notifyTransportChange();
+          recordPingSample(performance.now() - payload.ts);
+        }
+      });
+
+      ch.on('broadcast', { event: 'ping_report' }, ({ payload }) => {
+        if (hostSim && room?.hostId === playerId && payload?.fromId && typeof payload.pingMs === 'number') {
+          hostSim.setChefLatency(payload.fromId, payload.pingMs);
         }
       });
 
@@ -1274,6 +1308,7 @@ export function createClientNet(callbacks) {
     getMode: () => (mode === 'online_ws' || mode === 'online_rt' ? 'online' : mode),
     getTransportLabel,
     getPingMs: () => pingMs,
+    getJitterMs: () => jitterMs,
     getPlayerId: () => playerId,
     getRoom: () => room,
     isHost: () => !room || room.hostId === playerId,
