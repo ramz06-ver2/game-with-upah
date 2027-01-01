@@ -16,14 +16,21 @@ export function createClientNet(callbacks) {
     }
     return new Promise((resolve, reject) => {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${location.host}/ws`;
+      const customWsUrl = import.meta.env?.VITE_WS_URL;
+      const url = customWsUrl ? customWsUrl : `${proto}//${location.host}/ws`;
       const sock = new WebSocket(url);
       ws = sock;
 
       const failTimer = setTimeout(() => {
         if (sock.readyState !== WebSocket.OPEN) {
           sock.close();
-          reject(new Error('Tidak dapat terhubung ke server multiplayer. Pastikan server aktif!'));
+          reject(
+            new Error(
+              customWsUrl
+                ? 'Tidak dapat terhubung ke server multiplayer.'
+                : 'Server WebSocket multiplayer belum terhubung (di Vercel gunakan mode Solo atau set VITE_WS_URL).'
+            )
+          );
         }
       }, 4500);
 
