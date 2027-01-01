@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { createKitchenSim, CHEF_COLORS } from '../src/shared/kitchenSim.js';
+import { createKitchenSim, CHEF_COLORS, DEFAULT_CHEF_STYLES } from '../src/shared/kitchenSim.js';
 import { LEVEL_DEFS, LEVEL_MAP } from '../src/shared/levels.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -83,6 +83,7 @@ function roomPayload(room) {
       id: p.id,
       name: p.name,
       color: p.color,
+      chefStyle: p.chefStyle,
       isHost: p.id === room.hostId,
     })),
   };
@@ -104,7 +105,7 @@ function startMatch(room) {
   room.status = 'playing';
   room.simInstance = createKitchenSim(
     room.levelId,
-    room.players.map((p) => ({ id: p.id, name: p.name, color: p.color }))
+    room.players.map((p) => ({ id: p.id, name: p.name, color: p.color, chefStyle: p.chefStyle }))
   );
 
   broadcast(room, {
@@ -163,6 +164,7 @@ wss.on('connection', (ws) => {
     id: `p${nextClientId++}`,
     name: 'Koki',
     color: CHEF_COLORS[0],
+    chefStyle: DEFAULT_CHEF_STYLES[0],
     roomCode: null,
     ws,
   };
@@ -192,6 +194,7 @@ wss.on('connection', (ws) => {
         const code = makeRoomCode();
         client.name = String(msg.name || 'Chef').trim().slice(0, 14) || 'Chef';
         client.color = CHEF_COLORS[0];
+        client.chefStyle = DEFAULT_CHEF_STYLES.includes(msg.chefStyle) ? msg.chefStyle : DEFAULT_CHEF_STYLES[0];
         client.roomCode = code;
         const room = {
           code,
@@ -227,6 +230,11 @@ wss.on('connection', (ws) => {
         client.name = String(msg.name || 'Chef').trim().slice(0, 14) || 'Chef';
         const usedColors = new Set(room.players.map((p) => p.color));
         client.color = CHEF_COLORS.find((c) => !usedColors.has(c)) || CHEF_COLORS[room.players.length % 4];
+        const usedStyles = new Set(room.players.map((p) => p.chefStyle));
+        client.chefStyle =
+          DEFAULT_CHEF_STYLES.includes(msg.chefStyle)
+            ? msg.chefStyle
+            : DEFAULT_CHEF_STYLES.find((s) => !usedStyles.has(s)) || DEFAULT_CHEF_STYLES[room.players.length % 4];
         client.roomCode = code;
         room.players.push(client);
         send(ws, { type: 'room_joined', playerId: client.id, room: roomPayload(room) });

@@ -11,6 +11,7 @@
     "test:sim": "node scripts/test-sim.mjs"
   },
   "dependencies": {
+    "@supabase/supabase-js": "2.121.0",
     "three": "^0.180.0",
     "ws": "^8.18.0"
   },

@@ -24,6 +24,7 @@ const PLATE_RETURN_DELAY = 5.2;
 const GRAVITY = 19.0;
 
 export const CHEF_COLORS = ['#ff5c5c', '#3b82f6', '#10b981', '#f59e0b'];
+export const DEFAULT_CHEF_STYLES = ['chef_classic', 'chef_pastry', 'chef_wok', 'chef_barista'];
 
 function clamp(v, lo, hi) {
   return v < lo ? lo : v > hi ? hi : v;
@@ -101,6 +102,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       id: p.id,
       name: p.name || `Chef ${idx + 1}`,
       color: p.color || CHEF_COLORS[idx % CHEF_COLORS.length],
+      chefStyle: p.chefStyle || DEFAULT_CHEF_STYLES[idx % DEFAULT_CHEF_STYLES.length],
       x: w.x,
       z: w.z,
       vx: 0,
@@ -1004,6 +1006,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
         id: c.id,
         name: c.name,
         color: c.color,
+        chefStyle: c.chefStyle,
         x: +c.x.toFixed(3),
         z: +c.z.toFixed(3),
         rot: +c.rot.toFixed(3),

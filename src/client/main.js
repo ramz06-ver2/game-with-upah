@@ -84,6 +84,7 @@ if (!CHEF_IDS.includes(chosenChefStyle)) chosenChefStyle = CHEF_IDS[0];
 let parsedGrid = null;
 let diorama = null;
 const chefMeshes = new Map();
+const chefDisplay = new Map(); // smooth 60fps interpolation for online snapshots
 const floorItemMeshes = new Map();
 const projectileMeshes = new Map();
 let latestSnapshot = null;
@@ -100,6 +101,7 @@ function loadStageScene(levelId) {
   if (diorama) scene.remove(diorama.group);
   for (const m of chefMeshes.values()) scene.remove(m.root);
   chefMeshes.clear();
+  chefDisplay.clear();
   for (const m of floorItemMeshes.values()) scene.remove(m.mesh);
   floorItemMeshes.clear();
   for (const m of projectileMeshes.values()) scene.remove(m.mesh);
@@ -193,7 +195,7 @@ const net = createClientNet({
   onRoomUpdate(room, pid) {
     if (room.levelId !== currentLevelId) loadStageScene(room.levelId);
     screenState = 'lobby';
-    hud.setScreen('lobby', { room, playerId: pid, mode: 'online' });
+    hud.setScreen('lobby', { room, playerId: pid, mode: 'online', transport: net.getTransportLabel() });
   },
   onGameStart(room, snapshot, pid, mode) {
     audio.unlock();
@@ -203,13 +205,13 @@ const net = createClientNet({
     clearPreviewChefs();
     latestSnapshot = snapshot;
     screenState = 'play';
-    hud.setScreen('play', { room, playerId: pid, mode });
+    hud.setScreen('play', { room, playerId: pid, mode, transport: net.getTransportLabel() });
   },
   onReturnLobby(room, pid) {
     audio.stopMusic();
     screenState = 'lobby';
     loadStageScene(room.levelId);
-    hud.setScreen('lobby', { room, playerId: pid, mode: 'online' });
+    hud.setScreen('lobby', { room, playerId: pid, mode: 'online', transport: net.getTransportLabel() });
   },
   onReturnMenu() {
     audio.stopMusic();
@@ -241,7 +243,7 @@ const hud = createHud(uiRoot, {
   async onCreateRoom(name, levelId) {
     audio.unlock();
     try {
-      await net.createRoom(name, levelId);
+      await net.createRoom(name, levelId, chosenChefStyle);
     } catch (e) {
       hud.setError(e.message);
     }
@@ -249,7 +251,7 @@ const hud = createHud(uiRoot, {
   async onJoinRoom(code, name) {
     audio.unlock();
     try {
-      await net.joinRoom(code, name);
+      await net.joinRoom(code, name, chosenChefStyle);
     } catch (e) {
       hud.setError(e.message);
     }
@@ -261,7 +263,7 @@ const hud = createHud(uiRoot, {
     net.startOnlineGame();
   },
   onStartSolo(levelId, name) {
-    net.startSolo(levelId, name);
+    net.startSolo(levelId, name, chosenChefStyle);
   },
   onRestart(levelId) {
     net.restartGame(levelId);
@@ -439,25 +441,42 @@ function animate(now) {
     diorama.syncSnapshot(latestSnapshot, screenState === 'play' ? targetIdx : -1, elapsed);
     syncDynamicItems(latestSnapshot);
 
-    // Sync chef meshes (assign distinct HD chef styles per player slot, with player's chosen style first!)
-    const orderedStyles = [chosenChefStyle, ...CHEF_IDS.filter((id) => id !== chosenChefStyle)];
+    // Sync chef meshes with synced chefStyle & silky 60fps interpolation for online snapshots
     const liveIds = new Set();
+    const interpBlend = net.getMode() === 'online' ? 1 - Math.exp(-dt * 18) : 1;
     latestSnapshot.chefs.forEach((c, idx) => {
       liveIds.add(c.id);
       let cm = chefMeshes.get(c.id);
-      if (!cm) {
-        const styleId = orderedStyles[idx % orderedStyles.length];
+      const styleId = c.chefStyle || CHEF_IDS[idx % CHEF_IDS.length];
+      if (!cm || cm.styleId !== styleId) {
+        if (cm) scene.remove(cm.root);
         cm = createChefMesh(c.color, c.id === myId, styleId);
+        cm.styleId = styleId;
         scene.add(cm.root);
         chefMeshes.set(c.id, cm);
       }
-      cm.update(c, dt, c.id === myId, elapsed, diorama.steelTex);
-      if (c.spraying) fx.burstFoam(c.x, c.z, c.rot);
+
+      let disp = chefDisplay.get(c.id);
+      if (!disp || Math.hypot(c.x - disp.x, c.z - disp.z) > 4.0) {
+        disp = { x: c.x, z: c.z, rot: c.rot };
+        chefDisplay.set(c.id, disp);
+      } else {
+        disp.x += (c.x - disp.x) * interpBlend;
+        disp.z += (c.z - disp.z) * interpBlend;
+        let diff = c.rot - disp.rot;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        disp.rot += diff * interpBlend;
+      }
+
+      cm.update({ ...c, x: disp.x, z: disp.z, rot: disp.rot }, dt, c.id === myId, elapsed, diorama.steelTex);
+      if (c.spraying) fx.burstFoam(disp.x, disp.z, disp.rot);
     });
     for (const [id, cm] of chefMeshes.entries()) {
       if (!liveIds.has(id)) {
         scene.remove(cm.root);
         chefMeshes.delete(id);
+        chefDisplay.delete(id);
       }
     }
 

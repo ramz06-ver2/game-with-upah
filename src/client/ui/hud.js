@@ -38,6 +38,8 @@ export function createHud(root, actions) {
   let roomData = null;
   let myPlayerId = null;
   let gameMode = 'solo';
+  let transportLabel = 'Solo';
+  let busyConnect = false;
 
   const popups = []; // { x, y, z, text, color, born }
 
@@ -96,15 +98,18 @@ export function createHud(root, actions) {
   }
 
   function setError(msg) {
+    busyConnect = false;
     errorMsg = msg || '';
     if (screen === 'menu' || screen === 'lobby') render();
   }
 
   function setScreen(nextScreen, extra = {}) {
+    busyConnect = false;
     screen = nextScreen;
     if (extra.room !== undefined) roomData = extra.room;
     if (extra.playerId !== undefined) myPlayerId = extra.playerId;
     if (extra.mode !== undefined) gameMode = extra.mode;
+    if (extra.transport !== undefined) transportLabel = extra.transport;
     if (extra.error !== undefined) errorMsg = extra.error;
     else if (nextScreen !== 'menu') errorMsg = '';
     worldLayer.innerHTML = '';
@@ -166,17 +171,17 @@ export function createHud(root, actions) {
               <label class="field-label" for="inp-code">Gabung Room Teman</label>
               <div class="join-row">
                 <input id="inp-code" class="text-input code-input" maxlength="4" value="${esc(urlRoom.toUpperCase())}" placeholder="ABCD" />
-                <button id="btn-join" class="btn btn-ocean">Gabung</button>
+                <button id="btn-join" class="btn btn-ocean" ${busyConnect ? 'disabled' : ''}>${busyConnect ? '⏳' : 'Gabung'}</button>
               </div>
-              <div style="font-size:11.5px;color:var(--text-muted);margin-top:9px;">
-                4 Koki HD &amp; 5 Pembeli Ekspresif siap meramaikan dapurmu!
+              <div style="font-size:11.5px;color:${urlRoom ? '#fde047' : 'var(--text-muted)'};margin-top:9px;">
+                ${urlRoom ? `✨ Kamu diundang ke Room <strong>${esc(urlRoom.toUpperCase())}</strong> — klik Gabung!` : '4 Koki HD & 5 Pembeli Ekspresif siap meramaikan dapurmu!'}
               </div>
             </div>
           </div>
 
           <div class="action-row">
-            <button id="btn-create" class="btn btn-primary">🌐 Buat Room Online</button>
-            <button id="btn-solo" class="btn btn-gold">🍳 Main Solo (2 Chef)</button>
+            <button id="btn-create" class="btn btn-primary" ${busyConnect ? 'disabled' : ''}>${busyConnect ? '⏳ Menghubungkan...' : '🌐 Buat Room Online'}</button>
+            <button id="btn-solo" class="btn btn-gold" ${busyConnect ? 'disabled' : ''}>🍳 Main Solo (2 Chef)</button>
           </div>
         </div>
       </div>
@@ -208,17 +213,25 @@ export function createHud(root, actions) {
     });
 
     screenLayer.querySelector('#btn-create').addEventListener('click', () => {
+      if (busyConnect) return;
       saveName(nameInp.value);
+      busyConnect = true;
+      errorMsg = '';
+      render();
       actions.onCreateRoom?.(playerName, selectedLevel);
     });
 
     screenLayer.querySelector('#btn-join').addEventListener('click', () => {
+      if (busyConnect) return;
       saveName(nameInp.value);
       const code = codeInp.value.trim().toUpperCase();
       if (code.length < 3) {
         setError('Masukkan kode room 4 huruf terlebih dahulu.');
         return;
       }
+      busyConnect = true;
+      errorMsg = '';
+      render();
       actions.onJoinRoom?.(code, playerName);
     });
 
@@ -237,11 +250,12 @@ export function createHud(root, actions) {
     for (let i = 0; i < 4; i++) {
       const p = roomData.players[i];
       if (p) {
+        const meta = CHEF_META[p.chefStyle] || CHEF_META[CHEF_IDS[i % 4]];
         slots.push(`
           <div class="player-slot filled">
-            <div class="chef-dot" style="background:${p.color}">👨‍🍳</div>
+            <div class="chef-dot" style="background:${p.color}">${meta.emoji}</div>
             <div style="font-family:Fredoka,sans-serif;font-weight:600;font-size:15px;">${esc(p.name)}</div>
-            <div style="font-size:11px;color:#fde047;margin-top:2px;">${p.isHost ? '👑 Host' : 'Siap Masak'}</div>
+            <div style="font-size:11px;color:#fde047;margin-top:2px;">${p.isHost ? '👑 Host' : 'Siap'} • ${esc(meta.name.replace('Koki ', ''))}</div>
           </div>
         `);
       } else {
@@ -258,7 +272,7 @@ export function createHud(root, actions) {
       <div class="overlay-backdrop">
         <div class="glass-card menu-card">
           <div class="brand-row" style="margin-bottom:14px;">
-            <div class="brand-pill">🌐 Lobby Online Multiplayer</div>
+            <div class="brand-pill">🌐 Online Multiplayer • ${esc(transportLabel)}</div>
             <h2 class="brand-title" style="font-size:36px;">Siapkan Tim Dapur!</h2>
           </div>
 
@@ -305,7 +319,8 @@ export function createHud(root, actions) {
   }
 
   function renderPlayHud() {
-    const codeLabel = gameMode === 'online' && roomData ? `Room: ${roomData.code}` : 'SOLO • Tab Ganti Chef';
+    const codeLabel =
+      gameMode === 'online' && roomData ? `Room: ${roomData.code} • ${transportLabel}` : 'SOLO • Tab Ganti Chef';
     screenLayer.innerHTML = `
       <div id="hud-orders" class="hud-orders"></div>
       <div class="hud-toolbar">
