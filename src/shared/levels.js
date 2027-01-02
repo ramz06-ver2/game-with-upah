@@ -225,20 +225,18 @@ export function parseLevelGrid(levelDef, difficultyMode = 'normal') {
     }
   }
 
-  // Normal mode = 1 serving window (keep rightmost); Hard mode = 2 serving windows (left + right)
-  if (difficultyMode !== 'hard') {
-    const serveIndices = [];
-    for (let i = 0; i < tiles.length; i++) {
-      if (tiles[i].type === TILE_TYPE.SERVING) serveIndices.push(i);
+  // Always keep a single serving window (rightmost) in both Normal and Hard modes
+  const serveIndices = [];
+  for (let i = 0; i < tiles.length; i++) {
+    if (tiles[i].type === TILE_TYPE.SERVING) serveIndices.push(i);
+  }
+  if (serveIndices.length > 1) {
+    let keepIdx = serveIndices[serveIndices.length - 1];
+    for (const idx of serveIndices) {
+      if (tiles[idx].col > tiles[keepIdx].col) keepIdx = idx;
     }
-    if (serveIndices.length > 1) {
-      let keepIdx = serveIndices[serveIndices.length - 1];
-      for (const idx of serveIndices) {
-        if (tiles[idx].col > tiles[keepIdx].col) keepIdx = idx;
-      }
-      for (const idx of serveIndices) {
-        if (idx !== keepIdx) tiles[idx].type = TILE_TYPE.COUNTER;
-      }
+    for (const idx of serveIndices) {
+      if (idx !== keepIdx) tiles[idx].type = TILE_TYPE.COUNTER;
     }
   }
 

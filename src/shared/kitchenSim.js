@@ -28,15 +28,29 @@ export const STUN_DURATION = 0.8;
 export const THROW_TEAMMATE_DIST = TILE * 1.3; // 1.3 tiles (2.08 world units)
 export const THROW_TEAMMATE_DURATION = 0.30;
 export const POWERUP_TTL = 10.0; // disappears after 10s if not picked up
-export const TIME_FREEZE_DURATION = 0.6; // rare freeze stops all timers for 0.6s
+export const TIME_FREEZE_DURATION = 3.5; // rare freeze stops all timers & freezes fires for 3.5s
 export const BURN_DANGER_SECS = 5.5;
 export const WASH_TIME = 1.75;
 export const SPEED_BOOTS_DURATION = 8.0;
 export const SHARP_KNIFE_DURATION = 10.0;
 const MAX_ORDERS = 9;
 export const PREP_DURATION = 30.0; // 30s preparation window before first customer wave arrives
-export const WAVE_COOLDOWN = 7.0; // 7s customer cooldown after a full order row clears
-export const WAVE_SIZES = [6, 7, 8, 9]; // Random order count per wave row
+export const WAVE_COOLDOWN = 7.0; // 7s customer cooldown after a full order wave clears (Normal mode)
+export const WAVE_SIZES = [6, 7, 8, 9]; // Random base order count per wave
+export const WAVE_ACTIVE_RANGE_NORMAL = [2, 3]; // Max concurrent orders in Normal mode
+export const WAVE_ACTIVE_RANGE_HARD = [3, 5]; // Max concurrent orders in Hard mode
+export const WAVE_SPAWN_DELAY_MIN = 5.9; // Minimum periodic wait before next 1-2 customers arrive
+export const WAVE_SPAWN_DELAY_MAX = 15.0; // Maximum periodic wait before next 1-2 customers arrive
+export const WAVE_REPLACE_DELAY_NORMAL = WAVE_SPAWN_DELAY_MIN; // Legacy export kept for compatibility
+export const WAVE_REPLACE_DELAY_HARD = WAVE_SPAWN_DELAY_MIN; // Legacy export kept for compatibility
+export const WAVE_FOLLOWUP_DELAY_NORMAL = WAVE_SPAWN_DELAY_MIN; // Legacy export kept for compatibility
+export const WAVE_FOLLOWUP_DELAY_HARD = WAVE_SPAWN_DELAY_MIN; // Legacy export kept for compatibility
+export const WAVE_STAGGER_DELAY_NORMAL = 0.85; // Legacy export kept for compatibility
+export const WAVE_STAGGER_DELAY_HARD = 0.55; // Legacy export kept for compatibility
+export const WAVE_DRIP_INTERVAL_NORMAL = 5.5; // Legacy export kept for compatibility
+export const WAVE_DRIP_INTERVAL_HARD = 4.2; // Legacy export kept for compatibility
+export const HARD_ORDER_TIME_PENALTY = 7; // Hard mode: -7s fixed order duration
+export const HARD_ORDER_MULT = 1.3; // Hard mode: +30% more orders
 const PLATE_RETURN_DELAY = 5.2;
 const GRAVITY = 19.0;
 const CLIENT_CTRL_TIMEOUT = 0.6;
@@ -321,15 +335,27 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
   });
 
   const tutorialQueue = isTutorial ? [...levelDef.recipes] : [];
-  const defaultTargets = levelDef.targetOrders || { normal: 8, hard: 12 };
+  const defaultTargets = levelDef.targetOrders || { normal: 6, hard: 8 };
+  const normalTarget = defaultTargets.normal || 6;
   const orderTarget = isTutorial
     ? tutorialQueue.length
     : typeof options.orderTarget === 'number' && options.orderTarget > 0
       ? Math.round(options.orderTarget)
-      : defaultTargets[difficultyMode] || 8;
-  const durationScale = !isTutorial && difficultyMode === 'hard' ? 0.8 : 1.0;
-  const orderTimeScale = !isTutorial && difficultyMode === 'hard' ? 0.8 : 1.0;
-  const orderIntervalScale = !isTutorial && difficultyMode === 'hard' ? 0.82 : 1.0;
+      : difficultyMode === 'hard'
+        ? Math.ceil(normalTarget * HARD_ORDER_MULT)
+        : normalTarget;
+  const durationScale = !isTutorial && difficultyMode === 'hard' ? 0.85 : 1.0;
+  const hardOrderPenalty = !isTutorial && difficultyMode === 'hard' ? HARD_ORDER_TIME_PENALTY : 0;
+  function rollWaveDelay() {
+    if (typeof options.waveFollowupDelay === 'number' && options.waveFollowupDelay >= 0) {
+      return options.waveFollowupDelay;
+    }
+    return WAVE_SPAWN_DELAY_MIN + rng() * (WAVE_SPAWN_DELAY_MAX - WAVE_SPAWN_DELAY_MIN);
+  }
+  const initialWaveSpawn =
+    typeof options.initialWaveSpawn === 'number' && options.initialWaveSpawn > 0
+      ? Math.round(options.initialWaveSpawn)
+      : null;
   const durationTotal = Math.round(levelDef.duration * durationScale);
   const prepDuration = isTutorial
     ? 0
@@ -337,7 +363,11 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       ? Math.max(0, options.prepDuration)
       : PREP_DURATION;
   const waveCooldownDuration =
-    typeof options.waveCooldown === 'number' ? Math.max(0, options.waveCooldown) : WAVE_COOLDOWN;
+    typeof options.waveCooldown === 'number'
+      ? Math.max(0, options.waveCooldown)
+      : difficultyMode === 'hard'
+        ? 0
+        : WAVE_COOLDOWN;
 
   const sim = {
     levelId: levelDef.id,
@@ -357,7 +387,7 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     floorItems: [], // { x, z, item }
     projectiles: [], // { id, x, y, z, vx, vy, vz, item, ownerId, age }
     powerUps: [], // { id, type: 'speed_boots'|'sharp_knife'|'time_freeze', x, z, ttl }
-    powerUpSpawnTimer: 16.0,
+    powerUpSpawnTimer: 14.0,
     timeFreezeTimer: 0,
     pendingPlates: [], // countdown timers
     events: [],
@@ -370,6 +400,9 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     waveCooldownDuration,
     waveNumber: 0,
     waveSize: 0,
+    waveMaxActive: 0,
+    waveRemaining: 0,
+    waveSpawnTimer: 0,
     score: 0,
     combo: 0,
     servedCount: 0,
@@ -472,12 +505,12 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
   }
 
   function spawnOrder(forcedRecipeId = null, bonusTime = 0, silent = false) {
-    if (sim.orders.length >= MAX_ORDERS) return;
+    if (sim.orders.length >= MAX_ORDERS) return false;
     const pool = levelDef.recipes;
     const recipeId = forcedRecipeId || pool[Math.floor(rng() * pool.length)];
     const recipe = RECIPES[recipeId];
-    if (!recipe) return;
-    const effectiveLimit = Math.max(30, Math.round(recipe.timeLimit * orderTimeScale + bonusTime));
+    if (!recipe) return false;
+    const effectiveLimit = Math.max(25, Math.round(recipe.timeLimit - hardOrderPenalty + bonusTime));
     const order = {
       id: nextOrderId++,
       recipeId,
@@ -492,20 +525,40 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
     };
     sim.orders.push(order);
     if (!silent) emit('order_new', { orderId: order.id, recipeId, kind: recipe.kind });
+    return true;
   }
 
   function spawnWave() {
-    const batchSize =
+    const baseSize =
       typeof options.fixedWaveSize === 'number' && options.fixedWaveSize > 0
-        ? Math.min(MAX_ORDERS, Math.round(options.fixedWaveSize))
+        ? Math.round(options.fixedWaveSize)
         : WAVE_SIZES[Math.floor(rng() * WAVE_SIZES.length)];
+    const batchSize =
+      !isTutorial && difficultyMode === 'hard' ? Math.ceil(baseSize * HARD_ORDER_MULT) : baseSize;
+    const [minActive, maxActive] =
+      !isTutorial && difficultyMode === 'hard' ? WAVE_ACTIVE_RANGE_HARD : WAVE_ACTIVE_RANGE_NORMAL;
+    const rolledMaxActive =
+      typeof options.maxActiveOrders === 'number' && options.maxActiveOrders > 0
+        ? Math.round(options.maxActiveOrders)
+        : minActive + Math.floor(rng() * (maxActive - minActive + 1));
     sim.waveNumber += 1;
     sim.waveSize = batchSize;
-    for (let i = 0; i < batchSize; i++) {
-      // Gentle +6s stagger across the 6..9 ticket wave row so players can clear them fairly
-      spawnOrder(null, i * 6, true);
+    sim.waveMaxActive = clamp(rolledMaxActive, 1, MAX_ORDERS);
+    // Open every wave (Normal & Hard) with 1-2 customers only; follow-up batches of 1-2 build up to waveMaxActive
+    const openingBatch = 1 + Math.floor(rng() * 2);
+    const requestedOpen = initialWaveSpawn !== null ? initialWaveSpawn : openingBatch;
+    const openCount = Math.min(batchSize, sim.waveMaxActive, requestedOpen, MAX_ORDERS - sim.orders.length);
+    for (let i = 0; i < openCount; i++) {
+      spawnOrder(null, i * 2, true);
     }
-    emit('wave_start', { waveNumber: sim.waveNumber, waveSize: batchSize });
+    sim.waveRemaining = Math.max(0, batchSize - openCount);
+    sim.waveSpawnTimer = sim.waveRemaining > 0 ? rollWaveDelay() : 0;
+    emit('wave_start', {
+      waveNumber: sim.waveNumber,
+      waveSize: batchSize,
+      waveMaxActive: sim.waveMaxActive,
+      opening: openCount,
+    });
   }
 
   // Tutorial spawns 1 dish at a time; regular matches wait out 30s prep before Wave 1 (unless prepDuration===0)
@@ -604,10 +657,15 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           servedCount: sim.servedCount,
           orderTarget: sim.orderTarget,
         });
-      } else if (sim.orders.length === 0 && sim.prepTimer <= 0 && sim.waveCooldown <= 0) {
-        // Entire wave row cleared -> 7s customer cooldown before next random 6-9 wave arrives!
-        sim.waveCooldown = sim.waveCooldownDuration;
-        emit('wave_clear', { waveNumber: sim.waveNumber, cooldown: sim.waveCooldown });
+      } else if (sim.orders.length === 0 && sim.waveRemaining === 0 && sim.prepTimer <= 0 && sim.waveCooldown <= 0) {
+        // Entire wave (active + remaining queued) cleared!
+        if (sim.waveCooldownDuration > 0) {
+          sim.waveCooldown = sim.waveCooldownDuration;
+          emit('wave_clear', { waveNumber: sim.waveNumber, cooldown: sim.waveCooldown });
+        } else {
+          // Hard mode: zero rest break between waves
+          spawnWave();
+        }
       }
     } else {
       sim.combo = 0;
@@ -1298,13 +1356,37 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
           return;
         }
 
-        // 2. Wave cooldown (7s) OR active order row countdown (waits until row is completely empty!)
+        // 2. Wave cooldown (Normal 7s, Hard 0s) OR periodic drip-feed arrivals within active wave
         if (sim.waveCooldown > 0) {
           sim.waveCooldown = Math.max(0, sim.waveCooldown - dt);
           if (sim.waveCooldown <= 0) {
             spawnWave();
           }
         } else {
+          // Bring in follow-up batches of 1-2 customers strictly every 5.9-15.0s until waveMaxActive is reached
+          if (sim.waveRemaining > 0) {
+            const cap = sim.waveMaxActive || MAX_ORDERS;
+            if (sim.orders.length >= cap) {
+              if (sim.waveSpawnTimer < WAVE_SPAWN_DELAY_MIN) {
+                sim.waveSpawnTimer = rollWaveDelay();
+              }
+            } else {
+              sim.waveSpawnTimer = Math.max(0, sim.waveSpawnTimer - dt);
+              if (sim.waveSpawnTimer <= 0) {
+                const openSlots = Math.min(cap - sim.orders.length, sim.waveRemaining);
+                const batchCount = Math.min(openSlots, 1 + Math.floor(rng() * 2));
+                let spawned = 0;
+                for (let bi = 0; bi < batchCount; bi++) {
+                  if (spawnOrder(null, bi * 2)) spawned += 1;
+                }
+                if (spawned > 0) {
+                  sim.waveRemaining -= spawned;
+                  sim.waveSpawnTimer = sim.waveRemaining > 0 ? rollWaveDelay() : 0;
+                }
+              }
+            }
+          }
+
           for (let i = sim.orders.length - 1; i >= 0; i--) {
             const o = sim.orders[i];
             o.timeLeft -= dt;
@@ -1317,15 +1399,19 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
               emit('order_expire', { orderId: o.id, penalty });
             }
           }
-          if (sim.orders.length === 0 && !sim.gameOver) {
-            sim.waveCooldown = sim.waveCooldownDuration;
-            emit('wave_clear', { waveNumber: sim.waveNumber, cooldown: sim.waveCooldown });
+          if (sim.orders.length === 0 && sim.waveRemaining === 0 && !sim.gameOver) {
+            if (sim.waveCooldownDuration > 0) {
+              sim.waveCooldown = sim.waveCooldownDuration;
+              emit('wave_clear', { waveNumber: sim.waveNumber, cooldown: sim.waveCooldown });
+            } else {
+              spawnWave();
+            }
           }
         }
       }
 
-      // 2b. Floor power-up spawning & 10s expiry
-      if (!frozen) {
+      // 2b. Floor power-up spawning (strictly after 30s prep finishes!) & 10s expiry
+      if (sim.prepTimer <= 0 && !frozen) {
         sim.powerUpSpawnTimer -= dt;
         if (sim.powerUpSpawnTimer <= 0) {
           spawnFloorPowerUp();
@@ -1902,6 +1988,8 @@ export function createKitchenSim(levelId, playerList = [], options = {}) {
       waveCooldown: +(sim.waveCooldown || 0).toFixed(2),
       waveNumber: sim.waveNumber || 0,
       waveSize: sim.waveSize || 0,
+      waveMaxActive: sim.waveMaxActive || 0,
+      waveRemaining: sim.waveRemaining || 0,
       score: sim.score,
       combo: sim.combo,
       maxCombo: sim.maxCombo,

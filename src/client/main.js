@@ -174,6 +174,7 @@ function loadStageScene(levelId, difficulty = currentDifficulty) {
 
   // Anchor 3D customer queue outside ALL serving windows & ground them flush on the outer world floor!
   customerQueue.clear();
+  customerQueue.setLevelId(currentLevelId);
   customerQueue.setGroundY(currentLevelId === 'bistro_sunlit' ? -0.52 : -0.44);
   const serveTiles = parsedGrid.tiles.filter((t) => t.type === TILE_TYPE.SERVING);
   hasDualServing = serveTiles.length > 1;
@@ -240,16 +241,23 @@ function handleEvents(events) {
       camShake = Math.max(camShake, 0.35);
       hud.addPopup(ev.x, ev.z, `SALAH -${ev.penalty}`, '#fb7185');
     } else if (ev.type === 'order_expire') {
-      if (ev.orderId != null) angryPlayedOrders.delete(ev.orderId);
+      if (ev.orderId != null) {
+        customerQueue.triggerExpire(ev.orderId);
+        angryPlayedOrders.delete(ev.orderId);
+      }
       camShake = Math.max(camShake, 0.38);
       hud.showCustomerBurst(`💢 Kecewa -${ev.penalty}`, '#fb7185');
       hud.addPopup(0, -1.5, `TELAT -${ev.penalty}`, '#fb7185');
     } else if (ev.type === 'powerup_pickup') {
+      if (ev.kind === 'time_freeze') {
+        fx.burstIceFreeze(ev.x, ev.z);
+        camShake = Math.max(camShake, 0.24);
+      }
       const lbl =
         ev.kind === 'speed_boots'
           ? '⚡ SEPATU KILAT!'
           : ev.kind === 'time_freeze'
-            ? '❄️ WAKTU BEKU 0,6s!'
+            ? '❄️ WAKTU BEKU 3,5s!'
             : '🔪 PISAU TAJAM!';
       const col = ev.kind === 'speed_boots' ? '#fde047' : ev.kind === 'time_freeze' ? '#bae6fd' : '#38bdf8';
       hud.addPopup(ev.x, ev.z, lbl, col);

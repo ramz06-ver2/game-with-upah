@@ -476,12 +476,33 @@ export function buildKitchenDiorama(levelDef, parsedGrid, qualityMode = 'hd') {
       station.add(anchor);
       vis.itemAnchor = anchor;
 
-      // Dynamic fire flames mesh (hidden unless tile.fire > 0)
+      // Dynamic fire flames mesh (hidden unless tile.fire > 0; freezes into crystalline blue ice during Time Freeze!)
       const fireGroup = new THREE.Group();
       fireGroup.position.y = 1.1;
       fireGroup.visible = false;
       const flameMatOuter = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 0.72, 0.1) });
       const flameMatInner = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 2.2, 0.4) });
+      const iceOuterMat = new THREE.MeshPhysicalMaterial({
+        color: '#7dd3fc',
+        emissive: '#0ea5e9',
+        emissiveIntensity: 0.75,
+        roughness: 0.12,
+        metalness: 0.05,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.08,
+        transparent: true,
+        opacity: 0.84,
+      });
+      const iceInnerMat = new THREE.MeshPhysicalMaterial({
+        color: '#e0f2fe',
+        emissive: '#38bdf8',
+        emissiveIntensity: 0.95,
+        roughness: 0.08,
+        clearcoat: 1.0,
+        transparent: true,
+        opacity: 0.9,
+      });
+      const cones = [];
       for (let f = 0; f < 4; f++) {
         const cone = new THREE.Mesh(
           new THREE.ConeGeometry(0.28 - f * 0.04, 0.85 + f * 0.1, 8),
@@ -489,7 +510,33 @@ export function buildKitchenDiorama(levelDef, parsedGrid, qualityMode = 'hd') {
         );
         cone.position.set((f - 1.5) * 0.16, 0.4, (f % 2 ? 0.12 : -0.12));
         fireGroup.add(cone);
+        cones.push({ mesh: cone, isOuter: f < 2 });
       }
+      // Faceted ice crystal cube encasing frozen flames
+      const iceBlock = new THREE.Mesh(
+        new THREE.BoxGeometry(0.86, 0.92, 0.86),
+        new THREE.MeshPhysicalMaterial({
+          color: '#bae6fd',
+          emissive: '#0284c7',
+          emissiveIntensity: 0.35,
+          roughness: 0.08,
+          clearcoat: 1.0,
+          transparent: true,
+          opacity: 0.42,
+        })
+      );
+      iceBlock.position.y = 0.44;
+      iceBlock.visible = false;
+      fireGroup.add(iceBlock);
+      fireGroup.userData = {
+        cones,
+        iceBlock,
+        flameMatOuter,
+        flameMatInner,
+        iceOuterMat,
+        iceInnerMat,
+        frozenState: false,
+      };
       station.add(fireGroup);
       vis.fireGroup = fireGroup;
     }
@@ -650,13 +697,33 @@ export function buildKitchenDiorama(levelDef, parsedGrid, qualityMode = 'hd') {
         }
       }
 
-      // Fire flame animation
+      // Fire flame animation (completely frozen into crystalline ice when timeFreezeTimer > 0!)
       if (vis.fireGroup) {
+        const isFrozen = (snapshot?.timeFreezeTimer || 0) > 0;
         vis.fireGroup.visible = fire > 0;
         if (fire > 0) {
+          const ud = vis.fireGroup.userData;
+          if (ud.frozenState !== isFrozen) {
+            ud.frozenState = isFrozen;
+            for (const c of ud.cones) {
+              c.mesh.material = isFrozen
+                ? c.isOuter
+                  ? ud.iceOuterMat
+                  : ud.iceInnerMat
+                : c.isOuter
+                  ? ud.flameMatOuter
+                  : ud.flameMatInner;
+            }
+            ud.iceBlock.visible = isFrozen;
+          }
           const s = 0.6 + fire * 0.65;
-          vis.fireGroup.scale.set(s, s * (0.9 + Math.sin(time * 18 + i) * 0.22), s);
-          vis.fireGroup.rotation.y = time * 4 + i;
+          if (isFrozen) {
+            // Completely still crystalline frozen flame
+            vis.fireGroup.scale.set(s, s * 0.95, s);
+          } else {
+            vis.fireGroup.scale.set(s, s * (0.9 + Math.sin(time * 18 + i) * 0.22), s);
+            vis.fireGroup.rotation.y = time * 4 + i;
+          }
         }
       }
     }

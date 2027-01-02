@@ -1,6 +1,7 @@
 // Gorgeous gradient HUD, Online Room Lobby, Order Tickets with Customer Avatars & 3D World Overlays
 import { LEVEL_DEFS, LEVEL_MAP } from '../../shared/levels.js';
 import { CHEF_IDS, CHEF_META } from '../render/characters.js';
+import { createChefPreviewRenderer } from '../render/chefPreview.js';
 import { getCustomerForOrder, getMoodFromRatio, renderCustomerSvg } from './customers.js';
 
 const MEAT_SVG = `<svg viewBox="0 0 32 32" aria-hidden="true"><path d="M5 17C3 10 10 5 18 6c7 1 11 6 10 12-1 6-8 9-15 8-5-1-7-4-8-9Z" fill="#fff1f2" stroke="#7f1d1d" stroke-width="1.8"/><path d="M7.5 16.8C6.2 11.8 11.5 8 17.5 8.8c5.2.7 8.2 4.3 7.5 8.8-.8 4.4-6 6.6-11.5 5.9-3.6-.5-5.2-2.9-6-6.7Z" fill="#dc2626"/><path d="M10.5 14c3 1 5.5-2 9-1.2M12 19.2c3-.8 5.2 1.2 8.2-.4" stroke="#fee2e2" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>`;
@@ -75,6 +76,7 @@ export function createHud(root, actions) {
   root.appendChild(screenLayer);
 
   let hudRefs = null;
+  const chefPreview = createChefPreviewRenderer();
 
   function showToast(msg) {
     toastMsg = msg;
@@ -139,6 +141,7 @@ export function createHud(root, actions) {
     else if (nextScreen !== 'menu') errorMsg = '';
     worldLayer.innerHTML = '';
     hudRefs = null;
+    if (nextScreen !== 'menu') chefPreview.unmount();
     render();
   }
 
@@ -185,6 +188,7 @@ export function createHud(root, actions) {
 
   function renderMenu() {
     const urlRoom = new URLSearchParams(location.search).get('room') || '';
+    const activeMeta = CHEF_META[selectedChef] || CHEF_META[CHEF_IDS[0]];
     const chefPills = CHEF_IDS.map((cid) => {
       const m = CHEF_META[cid];
       const active = cid === selectedChef;
@@ -197,46 +201,63 @@ export function createHud(root, actions) {
     }).join('');
     screenLayer.innerHTML = `
       <div class="overlay-backdrop">
-        <div class="glass-card menu-card">
-          <div class="brand-row">
-            <div class="brand-pill">🔥 3D Stylized • Online Multiplayer</div>
-            <h1 class="brand-title">Bistro Chaos 3D</h1>
-            <p class="brand-sub">Masak cepat, lempar bahan, padamkan api &amp; capai 3 bintang bersama teman secara online!</p>
-          </div>
-
-          ${errorMsg ? `<div class="error-banner">${esc(errorMsg)}</div>` : ''}
-
-          <div class="stage-grid">
-            ${renderStageCards(true)}
-          </div>
-
-          <div class="mode-toggle-row" style="max-width:440px;margin:0 auto 14px;">
-            <button type="button" class="mode-pill normal ${selectedDifficulty === 'normal' ? 'active' : ''}" data-diff="normal">😊 Normal (1 Jendela Saji)</button>
-            <button type="button" class="mode-pill hard ${selectedDifficulty === 'hard' ? 'active' : ''}" data-diff="hard">🔥 Sulit (2 Saji • Timer Ketat)</button>
-          </div>
-
-          <div class="menu-controls">
-            <div class="panel-box">
-              <label class="field-label" for="inp-name">Nama &amp; Karakter Koki (10 Pilihan)</label>
-              <input id="inp-name" class="text-input" maxlength="14" value="${esc(playerName)}" placeholder="Misal: ChefBudi" />
-              <div class="chef-picker">${chefPills}</div>
-            </div>
-            <div class="panel-box">
-              <label class="field-label" for="inp-code">Gabung Room Teman</label>
-              <div class="join-row">
-                <input id="inp-code" class="text-input code-input" maxlength="4" value="${esc(urlRoom.toUpperCase())}" placeholder="ABCD" />
-                <button id="btn-join" class="btn btn-ocean" ${busyConnect ? 'disabled' : ''}>${busyConnect ? '⏳' : 'Gabung'}</button>
+        <div class="glass-card menu-card menu-card-wide">
+          <div class="menu-layout">
+            <!-- LEFT COLUMN: Live 3D Character Preview + Player Name Editor underneath -->
+            <aside class="menu-char-col">
+              <div class="preview-header">
+                <div id="preview-role" class="preview-role">${activeMeta.emoji} ${esc(activeMeta.name)}</div>
               </div>
-              <div style="font-size:11.5px;color:${urlRoom ? '#fde047' : 'var(--text-muted)'};margin-top:9px;">
-                ${urlRoom ? `✨ Kamu diundang ke Room <strong>${esc(urlRoom.toUpperCase())}</strong> — klik Gabung!` : '10 Koki HD & 9 Pembeli Ekspresif bersuara siap meramaikan dapurmu!'}
+              <div id="chef-preview-stage" class="chef-preview-stage" title="Seret untuk memutar karakter 360°"></div>
+              <div class="preview-hint">↔ Seret untuk putar 360°</div>
+              <div class="preview-name-box">
+                <label class="field-label" for="inp-name">Nama Pemain</label>
+                <input id="inp-name" class="text-input" maxlength="14" value="${esc(playerName)}" placeholder="Misal: ChefBudi" />
+              </div>
+            </aside>
+
+            <!-- RIGHT COLUMN: Branding, Stages, Difficulty, Chef Picker & Play Buttons -->
+            <div class="menu-main-col">
+              <div class="brand-row" style="margin-bottom:16px;">
+                <div class="brand-pill">🔥 3D Stylized • Online Multiplayer</div>
+                <h1 class="brand-title">Bistro Chaos 3D</h1>
+                <p class="brand-sub">Masak cepat, lempar bahan, padamkan api &amp; capai target pesanan bersama teman!</p>
+              </div>
+
+              ${errorMsg ? `<div class="error-banner">${esc(errorMsg)}</div>` : ''}
+
+              <div class="stage-grid">
+                ${renderStageCards(true)}
+              </div>
+
+              <div class="mode-toggle-row" style="max-width:540px;margin:0 auto 14px;">
+                <button type="button" class="mode-pill normal ${selectedDifficulty === 'normal' ? 'active' : ''}" data-diff="normal">😊 Normal</button>
+                <button type="button" class="mode-pill hard ${selectedDifficulty === 'hard' ? 'active' : ''}" data-diff="hard">🔥 Sulit</button>
+              </div>
+
+              <div class="menu-controls">
+                <div class="panel-box">
+                  <label class="field-label">Pilih Karakter Koki (10 Pilihan)</label>
+                  <div class="chef-picker" style="margin-top:4px;">${chefPills}</div>
+                </div>
+                <div class="panel-box">
+                  <label class="field-label" for="inp-code">Gabung Room Teman</label>
+                  <div class="join-row">
+                    <input id="inp-code" class="text-input code-input" maxlength="4" value="${esc(urlRoom.toUpperCase())}" placeholder="ABCD" />
+                    <button id="btn-join" class="btn btn-ocean" ${busyConnect ? 'disabled' : ''}>${busyConnect ? '⏳' : 'Gabung'}</button>
+                  </div>
+                  <div style="font-size:11.5px;color:${urlRoom ? '#fde047' : 'var(--text-muted)'};margin-top:9px;">
+                    ${urlRoom ? `✨ Kamu diundang ke Room <strong>${esc(urlRoom.toUpperCase())}</strong> — klik Gabung!` : '10 Koki HD & 9 Pembeli Ekspresif bersuara siap meramaikan dapurmu!'}
+                  </div>
+                </div>
+              </div>
+
+              <div class="action-row">
+                <button id="btn-create" class="btn btn-primary" ${busyConnect ? 'disabled' : ''}>${busyConnect ? '⏳ Menghubungkan...' : '🌐 Buat Room Online'}</button>
+                <button id="btn-solo" class="btn btn-gold" ${busyConnect ? 'disabled' : ''}>🍳 Main Solo (2 Chef)</button>
+                <button id="btn-tutorial" class="btn btn-mint" ${busyConnect ? 'disabled' : ''}>🎓 Tutorial Level Ini</button>
               </div>
             </div>
-          </div>
-
-          <div class="action-row">
-            <button id="btn-create" class="btn btn-primary" ${busyConnect ? 'disabled' : ''}>${busyConnect ? '⏳ Menghubungkan...' : '🌐 Buat Room Online'}</button>
-            <button id="btn-solo" class="btn btn-gold" ${busyConnect ? 'disabled' : ''}>🍳 Main Solo (2 Chef)</button>
-            <button id="btn-tutorial" class="btn btn-mint" ${busyConnect ? 'disabled' : ''}>🎓 Tutorial Level Ini</button>
           </div>
         </div>
       </div>
@@ -244,8 +265,18 @@ export function createHud(root, actions) {
 
     const nameInp = screenLayer.querySelector('#inp-name');
     const codeInp = screenLayer.querySelector('#inp-code');
-    nameInp.addEventListener('input', (e) => saveName(e.target.value));
+    const previewStage = screenLayer.querySelector('#chef-preview-stage');
+    const roleEl = screenLayer.querySelector('#preview-role');
 
+    // Mount persistent singleton 3D preview renderer
+    chefPreview.mount(previewStage, selectedChef);
+
+    // Update name live WITHOUT re-rendering the menu or losing input focus
+    nameInp.addEventListener('input', (e) => {
+      saveName(e.target.value);
+    });
+
+    // Switch 3D preview character instantaneously WITHOUT re-rendering the DOM
     screenLayer.querySelectorAll('[data-chef]').forEach((btn) => {
       btn.addEventListener('click', () => {
         selectedChef = btn.dataset.chef;
@@ -254,8 +285,11 @@ export function createHud(root, actions) {
         } catch {
           // ignore
         }
+        screenLayer.querySelectorAll('[data-chef]').forEach((b) => b.classList.toggle('active', b.dataset.chef === selectedChef));
+        const meta = CHEF_META[selectedChef] || CHEF_META[CHEF_IDS[0]];
+        roleEl.textContent = `${meta.emoji} ${meta.name}`;
+        chefPreview.setChef(selectedChef);
         actions.onSelectChef?.(selectedChef);
-        render();
       });
     });
 
@@ -370,8 +404,8 @@ export function createHud(root, actions) {
           <div class="action-row">
             ${
               isHost
-                ? `<button id="btn-toggle-diff" class="btn ${diff === 'hard' ? 'btn-primary' : 'btn-mint'}">${diff === 'hard' ? '🔥 Sulit (2 Saji • Timer Ketat)' : '😊 Normal (1 Saji)'}</button>`
-                : `<div class="btn btn-ghost" style="cursor:default;">${diff === 'hard' ? '🔥 Sulit (2 Saji)' : '😊 Normal (1 Saji)'}</div>`
+                ? `<button id="btn-toggle-diff" class="btn ${diff === 'hard' ? 'btn-primary' : 'btn-mint'}">${diff === 'hard' ? '🔥 Sulit' : '😊 Normal'}</button>`
+                : `<div class="btn btn-ghost" style="cursor:default;">${diff === 'hard' ? '🔥 Sulit' : '😊 Normal'}</div>`
             }
             ${isHost ? `<button id="btn-toggle-tut" class="btn ${roomData.isTutorial ? 'btn-mint' : 'btn-ghost'}">${roomData.isTutorial ? '🎓 Tutorial (1x Menu)' : '🎯 Mode Target Pesanan'}</button>` : `<div class="btn btn-ghost" style="cursor:default;">${roomData.isTutorial ? '🎓 Tutorial' : '🎯 Target Pesanan'}</div>`}
             ${
@@ -429,6 +463,7 @@ export function createHud(root, actions) {
       <div id="hud-tutorial" class="tutorial-banner" style="display:none;"></div>
       <div class="hud-toolbar">
         <button id="btn-room-chip" class="room-chip">${esc(codeLabel)}</button>
+        <button id="btn-hint" class="btn btn-ghost btn-icon" title="Tampilkan/Sembunyikan Hint Kontrol">💡 Hint</button>
         <button id="btn-quality" class="btn btn-ghost btn-icon" title="Kualitas Grafis">${actions.getQuality?.() === 'lite' ? '⚡ Ringan' : '✨ HD'}</button>
         <button id="btn-mute" class="btn btn-ghost btn-icon">${actions.isMuted?.() ? '🔇' : '🔊'}</button>
         <button id="btn-exit" class="btn btn-ghost btn-icon">↩ Menu</button>
@@ -442,7 +477,7 @@ export function createHud(root, actions) {
         <div id="hud-combo" class="combo-badge" style="display:none;">x2 🔥</div>
         <div id="hud-buffs" class="buff-strip"></div>
       </div>
-      <div class="hud-keys">
+      <div id="hud-keys" class="hud-keys" style="display:none;">
         <span><span class="keycap">WASD</span>Gerak</span>
         <span><span class="keycap">Space</span>Ambil/Taruh</span>
         <span><span class="keycap">E</span>Potong/Cuci/Lempar</span>
@@ -468,6 +503,7 @@ export function createHud(root, actions) {
         </div>
       </div>
       <div id="freeze-overlay" class="freeze-overlay"></div>
+      <div id="freeze-badge" class="freeze-badge" style="display:none;">❄️ WAKTU BEKU • 3.5d</div>
       <div id="hud-timer" class="hud-timer">
         <svg viewBox="0 0 100 100">
           <circle cx="50" cy="50" r="42" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="8" />
@@ -493,6 +529,8 @@ export function createHud(root, actions) {
       timerText: screenLayer.querySelector('#timer-text'),
       qualityBtn: screenLayer.querySelector('#btn-quality'),
       muteBtn: screenLayer.querySelector('#btn-mute'),
+      hintBtn: screenLayer.querySelector('#btn-hint'),
+      keysBar: screenLayer.querySelector('#hud-keys'),
       lastOrderSig: '',
       orderCards: new Map(),
       lastOrderBarAt: 0,
@@ -508,7 +546,9 @@ export function createHud(root, actions) {
       lastTimerColor: '',
       lastTimerPanic: false,
       lastFrozen: false,
+      lastFreezeBadge: '',
       freezeOverlay: screenLayer.querySelector('#freeze-overlay'),
+      freezeBadge: screenLayer.querySelector('#freeze-badge'),
       worldPool: new Map(),
       worldSeen: new Set(),
       lastWorldAt: 0,
@@ -546,6 +586,28 @@ export function createHud(root, actions) {
       const q = actions.onToggleQuality?.();
       hudRefs.qualityBtn.textContent = q === 'lite' ? '⚡ Ringan' : '✨ HD';
       showToast(q === 'lite' ? 'Mode Grafis Ringan aktif' : 'Mode Grafis HD aktif');
+    });
+
+    // Restore saved hint preference (default hidden so screen stays unobstructed)
+    let showHints = false;
+    try {
+      showHints = localStorage.getItem('bistro_show_hints') === '1';
+    } catch {
+      showHints = false;
+    }
+    const applyHintState = () => {
+      if (hudRefs.keysBar) hudRefs.keysBar.style.display = showHints ? 'flex' : 'none';
+      if (hudRefs.hintBtn) hudRefs.hintBtn.classList.toggle('hint-active', showHints);
+    };
+    applyHintState();
+    hudRefs.hintBtn?.addEventListener('click', () => {
+      showHints = !showHints;
+      try {
+        localStorage.setItem('bistro_show_hints', showHints ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      applyHintState();
     });
 
     hudRefs.muteBtn.addEventListener('click', () => {
@@ -787,23 +849,11 @@ export function createHud(root, actions) {
     } else {
       const prepLeft = snap.prepTimer || 0;
       const waveCd = snap.waveCooldown || 0;
+      const freezeLeft = snap.timeFreezeTimer || 0;
+      const isFrozen = freezeLeft > 0;
 
-      // Show prep countdown (30s) OR between-wave customer cooldown (7s) cleanly in the top banner
-      if (prepLeft > 0) {
-        const pSecs = Math.ceil(prepLeft);
-        if (!hudRefs.lastTutVisible) {
-          hudRefs.lastTutVisible = true;
-          hudRefs.tutorialEl.style.display = 'flex';
-        }
-        const phaseSig = `prep:${pSecs}`;
-        if (phaseSig !== hudRefs.lastTutText) {
-          hudRefs.lastTutText = phaseSig;
-          hudRefs.tutorialEl.innerHTML = `
-            <div class="tut-head">⏳ WAKTU PERSIAPAN • <span>${pSecs} detik</span></div>
-            <div class="tut-body">Siapkan bahan, potong, & panaskan panci sebelum pelanggan pertama datang!</div>
-          `;
-        }
-      } else if (waveCd > 0) {
+      // Show between-wave customer cooldown (7s) cleanly; prep banner removed so timer ring stays clean
+      if (waveCd > 0) {
         const wSecs = Math.ceil(waveCd);
         if (!hudRefs.lastTutVisible) {
           hudRefs.lastTutVisible = true;
@@ -814,7 +864,7 @@ export function createHud(root, actions) {
           hudRefs.lastTutText = phaseSig;
           hudRefs.tutorialEl.innerHTML = `
             <div class="tut-head">☕ JEDA PELANGGAN • <span>${wSecs} detik</span></div>
-            <div class="tut-body">Gelombang #${snap.waveNumber || 1} selesai! Pesanan baru (6–9 menu) segera datang...</div>
+            <div class="tut-body">Gelombang #${snap.waveNumber || 1} selesai! Pesanan baru segera datang berkala...</div>
           `;
         }
       } else if (hudRefs.lastTutVisible) {
@@ -837,8 +887,9 @@ export function createHud(root, actions) {
         hudRefs.lastTimerDash = nextDash;
         hudRefs.timerRing.setAttribute('stroke-dashoffset', nextDash);
       }
+      // During Time Freeze (3.5s), timer ring & digits ALWAYS turn glowing icy blue (even if <= 30s panic!)
       const ringCol =
-        prepLeft > 0
+        isFrozen || prepLeft > 0
           ? '#38bdf8'
           : snap.timeLeft <= 30
             ? '#ef4444'
@@ -849,16 +900,23 @@ export function createHud(root, actions) {
         hudRefs.lastTimerColor = ringCol;
         hudRefs.timerRing.setAttribute('stroke', ringCol);
       }
-      const isPanic = prepLeft <= 0 && snap.timeLeft <= 30;
+      const isPanic = !isFrozen && prepLeft <= 0 && snap.timeLeft <= 30;
       if (isPanic !== hudRefs.lastTimerPanic) {
         hudRefs.lastTimerPanic = isPanic;
         hudRefs.timerEl.classList.toggle('panic', isPanic);
       }
-      const isFrozen = (snap.timeFreezeTimer || 0) > 0;
       if (isFrozen !== hudRefs.lastFrozen) {
         hudRefs.lastFrozen = isFrozen;
         hudRefs.timerEl.classList.toggle('frozen', isFrozen);
         if (hudRefs.freezeOverlay) hudRefs.freezeOverlay.classList.toggle('active', isFrozen);
+        if (hudRefs.freezeBadge) hudRefs.freezeBadge.style.display = isFrozen ? 'inline-flex' : 'none';
+      }
+      if (isFrozen && hudRefs.freezeBadge) {
+        const fbTxt = `❄️ BEKU • ${freezeLeft.toFixed(1)}d`;
+        if (fbTxt !== hudRefs.lastFreezeBadge) {
+          hudRefs.lastFreezeBadge = fbTxt;
+          hudRefs.freezeBadge.textContent = fbTxt;
+        }
       }
     }
 
@@ -960,15 +1018,22 @@ export function createHud(root, actions) {
         const item = dt.item;
 
         if (dt.fire > 0) {
-          const pt = projectFn(tile.x, 2.35, tile.z);
+          const isFireFrozen = (snap.timeFreezeTimer || 0) > 0;
+          const pt = projectFn(tile.x, 2.38, tile.z);
           if (pt) {
             const key = `fire:${dt.i}`;
             seen.add(key);
             const rec = getOrCreateWorldNode(key, 'alert');
             placeWorldAnchor(rec, pt.x, pt.y);
-            if (rec.lastText !== '🔥!') {
-              rec.lastText = '🔥!';
-              rec.el.textContent = '🔥!';
+            const fireTxt = isFireFrozen ? '🧊 API BEKU!' : '🔥 API!';
+            if (rec.lastText !== fireTxt) {
+              rec.lastText = fireTxt;
+              rec.el.textContent = fireTxt;
+            }
+            const fireCls = isFireFrozen ? 'w-alert frozen-fire' : 'w-alert';
+            if (rec.lastClass !== fireCls) {
+              rec.lastClass = fireCls;
+              rec.el.className = fireCls;
             }
           }
           continue;

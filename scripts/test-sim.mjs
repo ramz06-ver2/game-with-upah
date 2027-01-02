@@ -4,10 +4,17 @@ import { WebSocket } from 'ws';
 import {
   DEFAULT_CHEF_STYLES,
   EMOTE_COOLDOWN,
+  HARD_ORDER_MULT,
+  HARD_ORDER_TIME_PENALTY,
   PREP_DURATION,
   SOCIAL_COOLDOWN,
+  TIME_FREEZE_DURATION,
+  WAVE_ACTIVE_RANGE_HARD,
+  WAVE_ACTIVE_RANGE_NORMAL,
   WAVE_COOLDOWN,
   WAVE_SIZES,
+  WAVE_SPAWN_DELAY_MAX,
+  WAVE_SPAWN_DELAY_MIN,
   computeLatencyPushShare,
   createKitchenSim,
 } from '../src/shared/kitchenSim.js';
@@ -279,7 +286,7 @@ console.log('5) Testing Tutorial Mode (1 of each recipe completes level) & lean 
   console.log('   OK (3/3 tutorial recipes completed -> 3 stars!)');
 }
 
-console.log('6) Testing Normal (1 serving window) vs Hard (2 serving windows + tighter timer) on Burger Express...');
+console.log('6) Testing Single Serving Window & New Hard Mode (no 7s rest, -7s order time, +30% orders) on Burger Express...');
 {
   const ctrlNorm = createKitchenSim('burger_express', [{ id: 'p1', name: 'ChefA', color: '#ff0000' }], {
     difficulty: 'normal',
@@ -287,56 +294,43 @@ console.log('6) Testing Normal (1 serving window) vs Hard (2 serving windows + t
     rng: () => 0.01,
   });
   assert.equal(ctrlNorm.sim.tiles.filter((t) => t.type === TILE_TYPE.SERVING).length, 1, 'Expected 1 serving window in Normal mode');
+  assert.equal(ctrlNorm.sim.waveCooldownDuration, 7.0, 'Expected 7s wave cooldown in Normal mode');
 
   const ctrl = createKitchenSim('burger_express', [{ id: 'p1', name: 'ChefA', color: '#ff0000' }], {
     difficulty: 'hard',
     prepDuration: 0,
+    initialWaveSpawn: 2,
     rng: () => 0.01, // deterministically pick classic_burger
   });
   const { sim } = ctrl;
-  assert.ok(sim.timeLeft < ctrlNorm.sim.timeLeft, 'Expected tighter duration in Hard mode');
-  assert.ok(sim.orderTarget > ctrlNorm.sim.orderTarget, 'Expected higher order target in Hard mode');
+  assert.equal(sim.waveCooldownDuration, 0, 'Expected NO 7s rest cooldown in Hard mode');
+  assert.equal(sim.orderTarget, Math.ceil(ctrlNorm.sim.orderTarget * HARD_ORDER_MULT), 'Expected +30% order target in Hard mode');
+  assert.equal(sim.orders[0].timeLimit, ctrlNorm.sim.orders[0].timeLimit - HARD_ORDER_TIME_PENALTY, 'Expected -7s fixed order duration in Hard mode');
   const servingTiles = sim.tiles.filter((t) => t.type === TILE_TYPE.SERVING);
-  assert.equal(servingTiles.length, 2, 'Expected 2 serving windows on Burger Express Hard mode');
-  const leftWin = servingTiles.find((t) => t.col === 0);
-  const rightWin = servingTiles.find((t) => t.col === sim.cols - 1);
-  assert.ok(leftWin && rightWin, 'Expected left (col=0) and right (col=cols-1) serving windows');
+  assert.equal(servingTiles.length, 1, 'Expected exactly 1 serving window even in Hard mode');
+  const serveWin = servingTiles[0];
+  assert.equal(serveWin.col, sim.cols - 1, 'Expected rightmost serving window');
 
   const chef = sim.chefs[0];
-  // Serve 1st burger on LEFT serving window
-  chef.heldItem = {
-    id: 701,
-    kind: 'plate',
-    dirty: false,
-    washProgress: 1,
-    contents: [
-      { type: 'bun', state: 'raw' },
-      { type: 'meat', state: 'cooked' },
-    ],
-  };
-  faceTile(sim, chef, leftWin);
-  ctrl.triggerAction('p1', 'interact');
-  assert.equal(sim.servedCount, 1);
-  assert.equal(sim.combo, 1);
-  stepFor(ctrl, 0.25);
-
-  // Serve 2nd burger on RIGHT serving window
-  chef.heldItem = {
-    id: 702,
-    kind: 'plate',
-    dirty: false,
-    washProgress: 1,
-    contents: [
-      { type: 'bun', state: 'raw' },
-      { type: 'meat', state: 'cooked' },
-    ],
-  };
-  faceTile(sim, chef, rightWin);
-  ctrl.triggerAction('p1', 'interact');
+  for (let i = 0; i < 2; i++) {
+    chef.heldItem = {
+      id: 701 + i,
+      kind: 'plate',
+      dirty: false,
+      washProgress: 1,
+      contents: [
+        { type: 'bun', state: 'raw' },
+        { type: 'meat', state: 'cooked' },
+      ],
+    };
+    faceTile(sim, chef, serveWin);
+    ctrl.triggerAction('p1', 'interact');
+    stepFor(ctrl, 0.25);
+  }
   assert.equal(sim.servedCount, 2);
   assert.equal(sim.combo, 2);
   assert.ok(sim.score >= 140, `Expected score >= 140 after 2 burgers, got ${sim.score}`);
-  console.log(`   OK (left & right serving windows synced: served=${sim.servedCount}, combo=x${sim.combo}, score=${sim.score})`);
+  console.log(`   OK (1 serving window, 0s rest, -7s duration, +30% target=${sim.orderTarget} vs ${ctrlNorm.sim.orderTarget}, score=${sim.score})`);
 }
 
 console.log('7) Testing Strict Chopping Lock, 25% faster chop, +20s orders, 180ms cooldown & idle pose...');
@@ -493,6 +487,7 @@ console.log('10) Testing Order Target Victory/Defeat, 6 Emotes, Unified 3s Socia
   const ctrlWin = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], {
     orderTarget: 2,
     prepDuration: 0,
+    initialWaveSpawn: 2,
     rng: () => 0.01,
   });
   const winServe = ctrlWin.sim.tiles.find((t) => t.type === TILE_TYPE.SERVING);
@@ -578,110 +573,229 @@ console.log('10) Testing Order Target Victory/Defeat, 6 Emotes, Unified 3s Socia
   ctrlSoc.step(0.05);
   assert.ok(a.speedBoostTimer > 7.5, 'Expected speed_boots buff granted on pickup');
 
-  // Rare 0.6s Time Freeze power-up stops shift & order timers while chefs keep moving
+  // Rare 3.5s Time Freeze power-up stops shift, order, fire & wave timers while chefs keep moving
+  assert.equal(TIME_FREEZE_DURATION, 3.5, 'Expected TIME_FREEZE_DURATION to be 3.5s');
   const puIce = ctrlSoc.spawnPowerUp('time_freeze', floorIdx);
   assert.ok(puIce, 'Expected time_freeze power-up spawned');
   a.x = puIce.x; a.z = puIce.z;
   ctrlSoc.step(0.05);
-  assert.ok(ctrlSoc.sim.timeFreezeTimer >= 0.55, 'Expected 0.6s timeFreezeTimer');
+  assert.ok(ctrlSoc.sim.timeFreezeTimer >= 3.4, `Expected ~3.5s timeFreezeTimer, got ${ctrlSoc.sim.timeFreezeTimer}`);
   const tlBefore = ctrlSoc.sim.timeLeft;
   const oBefore = ctrlSoc.sim.orders[0]?.timeLeft;
-  stepFor(ctrlSoc, 0.5);
-  assert.equal(ctrlSoc.sim.timeLeft, tlBefore, 'Shift timer must stay frozen during 0.6s freeze');
+  stepFor(ctrlSoc, 2.5);
+  assert.equal(ctrlSoc.sim.timeLeft, tlBefore, 'Shift timer must stay frozen during 3.5s freeze');
   if (oBefore !== undefined) {
-    assert.equal(ctrlSoc.sim.orders[0].timeLeft, oBefore, 'Order timer must stay frozen during 0.6s freeze');
+    assert.equal(ctrlSoc.sim.orders[0].timeLeft, oBefore, 'Order timer must stay frozen during 3.5s freeze');
   }
-  console.log('   OK (1.3-tile throw, grab/shove/bonk anim states, 10s TTL, 0.6s freeze & 10/9 roster verified)');
+  stepFor(ctrlSoc, 1.2);
+  assert.equal(ctrlSoc.sim.timeFreezeTimer, 0, 'timeFreezeTimer must expire after 3.5s');
+  assert.ok(ctrlSoc.sim.timeLeft < tlBefore, 'Shift timer must resume after 3.5s freeze');
+  console.log('   OK (1.3-tile throw, grab/shove/bonk anim states, 10s TTL, 3.5s freeze & 10/9 roster verified)');
 }
 
-console.log('11) Testing 30s Prep Phase, Random 6-9 Wave Rows & 7s Customer Cooldown...');
+console.log('11) Testing 30s Prep (No Power-Ups), Concurrent Cap (2-3 Normal / 3-5 Hard), Rotation & Cooldown...');
 {
   assert.equal(PREP_DURATION, 30.0, 'Prep duration must be 30s');
   assert.equal(WAVE_COOLDOWN, 7.0, 'Wave cooldown must be 7s');
   assert.deepEqual(WAVE_SIZES, [6, 7, 8, 9], 'Wave sizes must be [6, 7, 8, 9]');
+  assert.deepEqual(WAVE_ACTIVE_RANGE_NORMAL, [2, 3], 'Normal concurrent cap must be [2, 3]');
+  assert.deepEqual(WAVE_ACTIVE_RANGE_HARD, [3, 5], 'Hard concurrent cap must be [3, 5]');
 
-  // Verify random wave picks across [6, 7, 8, 9]
+  // Verify wave sizes across [6, 7, 8, 9], opening batch always 1-2, and concurrent cap in [2, 3] for Normal
   const seenSizes = new Set();
+  const seenNormalCaps = new Set();
   for (const rVal of [0.05, 0.3, 0.55, 0.85]) {
     const c = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], {
       prepDuration: 0,
       rng: () => rVal,
     });
-    seenSizes.add(c.sim.orders.length);
+    assert.ok(c.sim.waveMaxActive >= 2 && c.sim.waveMaxActive <= 3, `Normal waveMaxActive must be 2-3, got ${c.sim.waveMaxActive}`);
+    assert.ok(c.sim.orders.length >= 1 && c.sim.orders.length <= 2, `Opening batch must be 1-2 in Normal, got ${c.sim.orders.length}`);
+    assert.equal(c.sim.waveRemaining, c.sim.waveSize - c.sim.orders.length, 'Remaining wave orders must be queued for follow-up batches');
+    seenSizes.add(c.sim.waveSize);
+    seenNormalCaps.add(c.sim.waveMaxActive);
   }
   assert.deepEqual([...seenSizes].sort((a, b) => a - b), [6, 7, 8, 9], 'All wave sizes 6,7,8,9 must be reachable');
+  assert.deepEqual([...seenNormalCaps].sort((a, b) => a - b), [2, 3], 'Both Normal concurrent caps 2 and 3 must be reachable');
 
-  // Verify full 30s prep -> Wave 1 -> wait until all cleared -> 7s cooldown -> Wave 2
+  // Verify Hard opening batch is STILL 1-2, then follow-up batches build up to [3, 4, 5]
+  const seenHardCaps = new Set();
+  for (const rVal of [0.05, 0.45, 0.85]) {
+    const ch = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], {
+      difficulty: 'hard',
+      prepDuration: 0,
+      rng: () => rVal,
+    });
+    assert.ok(ch.sim.waveMaxActive >= 3 && ch.sim.waveMaxActive <= 5, `Hard waveMaxActive must be 3-5, got ${ch.sim.waveMaxActive}`);
+    assert.ok(ch.sim.orders.length >= 1 && ch.sim.orders.length <= 2, `Opening batch must be 1-2 in Hard too, got ${ch.sim.orders.length}`);
+    seenHardCaps.add(ch.sim.waveMaxActive);
+  }
+  assert.deepEqual([...seenHardCaps].sort((a, b) => a - b), [3, 4, 5], 'All Hard concurrent caps 3,4,5 must be reachable');
+
+  // Verify full 30s prep has ZERO power-ups (P2) and Wave 1 opens with 1-2 then follows up to waveMaxActive
   const ctrl = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'PrepChef', color: '#ff0000' }], {
-    orderTarget: 20, // high target so Wave 1 clearing triggers Wave 2 instead of victory
-    rng: () => 0.01, // picks waveSize=6 and tomato_soup
+    orderTarget: 20,
+    rng: () => 0.01, // waveSize=6, waveMaxActive=2, openingBatch=1, tomato_soup
   });
   const { sim } = ctrl;
   const fullShift = sim.timeLeft;
   assert.equal(sim.prepTimer, 30.0, 'Match must start with 30s prepTimer');
   assert.equal(sim.orders.length, 0, 'No orders may exist during 30s prep phase');
+  assert.equal(sim.powerUps.length, 0, 'No power-ups may exist at start');
 
-  // Advance 20s into prep: still 0 orders and shift clock still paused at full duration!
-  stepFor(ctrl, 20.0);
-  assert.ok(sim.prepTimer > 9.5 && sim.prepTimer < 10.5, `Expected ~10s prep left, got ${sim.prepTimer}`);
-  assert.equal(sim.orders.length, 0, 'Still 0 orders while prepTimer > 0');
-  assert.equal(sim.timeLeft, fullShift, 'Main shift timer must remain paused during prep');
+  stepFor(ctrl, 16.5);
+  assert.equal(sim.powerUps.length, 0, 'No power-ups may spawn at t=16.5s during 30s prep');
+  stepFor(ctrl, 8.5); // t=25.0s
+  assert.equal(sim.powerUps.length, 0, 'No power-ups may spawn at t=25.0s during 30s prep');
+  stepFor(ctrl, 4.9); // t=29.9s
+  assert.equal(sim.powerUps.length, 0, 'No power-ups may spawn at t=29.9s during 30s prep');
+  assert.equal(sim.orders.length, 0);
+  assert.equal(sim.timeLeft, fullShift);
+  const prepEvents = ctrl.drainEvents();
+  assert.equal(prepEvents.some((e) => e.type === 'powerup_spawn'), false, 'Zero powerup_spawn events during 30s prep');
 
-  // Finish remaining 10s of prep -> Wave 1 spawns (6 orders)!
-  stepFor(ctrl, 10.2);
-  assert.equal(sim.prepTimer, 0, 'prepTimer should reach 0');
-  assert.equal(sim.waveNumber, 1, 'Wave 1 should start right after 30s prep');
-  assert.equal(sim.orders.length, 6, 'Wave 1 should have 6 orders');
+  stepFor(ctrl, 0.2); // t=30.1s -> Wave 1 begins with 1 customer!
+  assert.equal(sim.prepTimer, 0);
+  assert.equal(sim.waveNumber, 1);
+  assert.equal(sim.waveSize, 6);
+  assert.equal(sim.waveMaxActive, 2);
+  assert.equal(sim.orders.length, 1, 'Wave 1 opens with 1 customer (1-2 range)');
+  assert.equal(sim.waveRemaining, 5, '5 orders remain queued to follow up');
+  assert.equal(ctrl.getSnapshot().waveMaxActive, 2, 'Snapshot must expose waveMaxActive');
 
-  // Serve 5 of the 6 orders -> NO new orders should spawn while 1 remains!
+  // Periodic delay MUST be strictly within [5.9, 15.0] seconds!
+  assert.equal(WAVE_SPAWN_DELAY_MIN, 5.9, 'Minimum periodic spawn delay must be 5.9s');
+  assert.equal(WAVE_SPAWN_DELAY_MAX, 15.0, 'Maximum periodic spawn delay must be 15.0s');
+  assert.ok(sim.waveSpawnTimer >= 5.7 && sim.waveSpawnTimer <= 15.0, `waveSpawnTimer must start in [5.9, 15.0] (after ~0.1s tick), got ${sim.waveSpawnTimer}`);
+
+  // At t+3s, follow-up customer must NOT have arrived yet!
+  stepFor(ctrl, 3.0);
+  assert.equal(sim.orders.length, 1, 'Must wait at least 5.9s before next customer arrives');
+
+  // After full 5.9s window, 2nd customer arrives to reach waveMaxActive=2!
+  stepFor(ctrl, 3.1);
+  assert.equal(sim.orders.length, 2, 'Follow-up customer must bring Normal active orders up to waveMaxActive=2');
+  assert.equal(sim.waveRemaining, 4);
+
+  // Even after waiting 10s without serving, concurrent orders MUST stay capped at waveMaxActive (2)!
+  stepFor(ctrl, 10.0);
+  assert.equal(sim.orders.length, 2, 'Concurrent orders must NEVER exceed waveMaxActive while waiting');
+  assert.equal(sim.waveRemaining, 4, 'Queued customers wait until a slot frees up');
+
+  // Advance another ~10s -> power-up spawning resumes naturally after prep!
+  stepFor(ctrl, 10.0);
+  const postPrepEvents = ctrl.drainEvents();
+  assert.ok(
+    sim.powerUps.length > 0 || postPrepEvents.some((e) => e.type === 'powerup_spawn'),
+    'Power-ups must spawn normally after 30s prep finishes'
+  );
+
+  // Serve 1 order -> replacement enters within <= WAVE_REPLACE_DELAY_NORMAL + 0.15s (<= 1.55s)
   const serveTile = sim.tiles.find((t) => t.type === TILE_TYPE.SERVING);
-  for (let i = 0; i < 5; i++) {
+  const serveOne = (idSeed) => {
     sim.chefs[0].heldItem = {
-      id: 900 + i,
+      id: idSeed,
       kind: 'plate',
       dirty: false,
       washProgress: 1,
-      contents: [
-        { type: 'tomato', state: 'cooked' },
-        { type: 'tomato', state: 'cooked' },
-        { type: 'tomato', state: 'cooked' },
-      ],
+      contents: [{ type: 'tomato', state: 'cooked' }, { type: 'tomato', state: 'cooked' }, { type: 'tomato', state: 'cooked' }],
     };
     faceTile(sim, sim.chefs[0], serveTile);
     ctrl.triggerAction('p1', 'interact');
-    stepFor(ctrl, 0.25);
-  }
-  assert.equal(sim.orders.length, 1, 'Must wait until wave finishes; no mid-wave spawns allowed');
-  assert.equal(sim.waveCooldown, 0, 'Cooldown must not start while orders remain');
-
-  // Serve the 6th (last) order of Wave 1 -> 7s customer cooldown starts!
-  sim.chefs[0].heldItem = {
-    id: 999,
-    kind: 'plate',
-    dirty: false,
-    washProgress: 1,
-    contents: [
-      { type: 'tomato', state: 'cooked' },
-      { type: 'tomato', state: 'cooked' },
-      { type: 'tomato', state: 'cooked' },
-    ],
   };
-  faceTile(sim, sim.chefs[0], serveTile);
-  ctrl.triggerAction('p1', 'interact');
-  assert.equal(sim.orders.length, 0, 'Wave 1 completely cleared');
-  assert.equal(sim.waveCooldown, 7.0, '7s customer cooldown must start immediately after wave clears');
+  serveOne(900);
+  stepFor(ctrl, 0.2);
+  assert.equal(sim.orders.length, 1, 'After serving 1 of 2, 1 active order remains');
+  assert.equal(sim.waveCooldown, 0, 'Must NOT enter cooldown while waveRemaining > 0');
+  stepFor(ctrl, 3.0);
+  assert.equal(sim.orders.length, 1, 'Replacement customer must NOT arrive before 5.9s');
+  stepFor(ctrl, 3.2);
+  assert.equal(sim.orders.length, 2, 'Replacement customer must enter after >= 5.9s periodic delay');
+  assert.equal(sim.waveRemaining, 3, 'Remaining queue must decrement to 3');
 
-  // Advance 5s into cooldown -> still 0 orders
+  // Drain the rest of Wave 1 until active + remaining are all cleared -> 7s cooldown starts
+  let idCounter = 1000;
+  while (sim.orders.length > 0 || sim.waveRemaining > 0) {
+    if (sim.orders.length > 0) {
+      serveOne(idCounter++);
+      if (sim.orders.length === 0 && sim.waveRemaining === 0) break;
+    }
+    stepFor(ctrl, 0.25);
+    assert.ok(sim.orders.length <= sim.waveMaxActive, 'Never exceed waveMaxActive during rotation');
+  }
+  assert.equal(sim.waveCooldown, 7.0, '7s customer cooldown starts ONLY after active + queued orders all clear');
+
   stepFor(ctrl, 5.0);
-  assert.equal(sim.orders.length, 0, 'No orders during 7s customer cooldown');
-  assert.ok(sim.waveCooldown > 1.8 && sim.waveCooldown < 2.2, `Expected ~2s cooldown left, got ${sim.waveCooldown}`);
-
-  // Finish remaining 2s -> Wave 2 spawns!
+  assert.equal(sim.orders.length, 0, 'No orders during 7s cooldown');
   stepFor(ctrl, 2.2);
   assert.equal(sim.waveCooldown, 0);
-  assert.equal(sim.waveNumber, 2, 'Wave 2 must spawn right after 7s cooldown');
-  assert.ok(sim.orders.length >= 6 && sim.orders.length <= 9, `Expected 6-9 orders in Wave 2, got ${sim.orders.length}`);
-  console.log(`   OK (30s prep, random 6-9 waves, wait-until-clear & 7s cooldown -> Wave 2=${sim.orders.length} verified)`);
+  assert.equal(sim.waveNumber, 2, 'Wave 2 must start after 7s cooldown');
+  // Verify Wave 2 opens with 1-2 customers (not all waveMaxActive at once)
+  assert.ok(sim.orders.length >= 1 && sim.orders.length <= 2, 'Wave 2 opens with 1-2 customers');
+
+  // Verify Hard mode: opens with 1-2, follows up in 1-2 batches to waveMaxActive=4, +30% wave size, 0s cooldown
+  const ctrlHard = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'HardChef', color: '#ff0000' }], {
+    difficulty: 'hard',
+    orderTarget: 30,
+    prepDuration: 0,
+    fixedWaveSize: 4, // ceil(4 * 1.3) = 6 orders
+    maxActiveOrders: 4,
+    rng: () => 0.99, // openingBatch=2, followup batches of 2
+  });
+  assert.equal(ctrlHard.sim.waveSize, 6, 'Hard mode wave size must be +30% rounded up (4 -> 6)');
+  assert.equal(ctrlHard.sim.waveMaxActive, 4);
+  assert.equal(ctrlHard.sim.orders.length, 2, 'Hard mode opens with 2 customers (1-2 range)');
+  assert.equal(ctrlHard.sim.waveRemaining, 4);
+
+  // Follow-up batch must wait >= 5.9s..15.0s (with rng=0.99, ~14.91s) before bringing Hard mode from 2 -> 4!
+  assert.ok(ctrlHard.sim.waveSpawnTimer >= 5.9 && ctrlHard.sim.waveSpawnTimer <= 15.0, 'Hard waveSpawnTimer must be in [5.9, 15.0]');
+  stepFor(ctrlHard, 5.5);
+  assert.equal(ctrlHard.sim.orders.length, 2, 'Hard follow-up must NOT arrive before 5.9s');
+  stepFor(ctrlHard, 9.6);
+  assert.equal(ctrlHard.sim.orders.length, 4, 'Hard follow-up batch must bring active orders from 2 to 4');
+  assert.equal(ctrlHard.sim.waveRemaining, 2);
+
+  // Even after waiting 10s, Hard orders stay capped at 4
+  stepFor(ctrlHard, 10.0);
+  assert.equal(ctrlHard.sim.orders.length, 4, 'Hard orders must stay capped at waveMaxActive');
+
+  const hServe = ctrlHard.sim.tiles.find((t) => t.type === TILE_TYPE.SERVING);
+  const serveHard = (idSeed) => {
+    const rid = ctrlHard.sim.orders[0]?.recipeId || 'tomato_soup';
+    const contents =
+      rid === 'onion_soup'
+        ? [{ type: 'onion', state: 'cooked' }, { type: 'onion', state: 'cooked' }, { type: 'onion', state: 'cooked' }]
+        : rid === 'garden_salad'
+          ? [{ type: 'lettuce', state: 'chopped' }, { type: 'tomato', state: 'chopped' }]
+          : [{ type: 'tomato', state: 'cooked' }, { type: 'tomato', state: 'cooked' }, { type: 'tomato', state: 'cooked' }];
+    ctrlHard.sim.chefs[0].heldItem = {
+      id: idSeed,
+      kind: 'plate',
+      dirty: false,
+      washProgress: 1,
+      contents,
+    };
+    faceTile(ctrlHard.sim, ctrlHard.sim.chefs[0], hServe);
+    ctrlHard.triggerAction('p1', 'interact');
+  };
+  serveHard(1200);
+  stepFor(ctrlHard, 0.2);
+  assert.equal(ctrlHard.sim.orders.length, 3);
+  stepFor(ctrlHard, 5.5);
+  assert.equal(ctrlHard.sim.orders.length, 3, 'Hard replacement must NOT arrive before 5.9s');
+  stepFor(ctrlHard, 9.6);
+  assert.equal(ctrlHard.sim.orders.length, 4, 'Hard replacement customer must enter after periodic delay [5.9, 15.0]');
+  assert.equal(ctrlHard.sim.waveRemaining, 1);
+
+  let hId = 1300;
+  while (ctrlHard.sim.waveNumber === 1) {
+    if (ctrlHard.sim.orders.length > 0) serveHard(hId++);
+    stepFor(ctrlHard, 0.25);
+    assert.ok(ctrlHard.sim.orders.length <= 4, 'Hard must never exceed waveMaxActive');
+  }
+  assert.equal(ctrlHard.sim.waveCooldown, 0, 'Hard mode must have zero cooldown between waves');
+  assert.equal(ctrlHard.sim.waveNumber, 2, 'Hard mode must jump straight to Wave 2 with no 7s break');
+  console.log('   OK (30s prep zero power-ups, Normal 2-3 / Hard 3-5 cap, rotation, Normal 7s CD & Hard 0s CD verified)');
 }
 
 console.log('\nALL TESTS PASSED!');

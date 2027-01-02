@@ -181,7 +181,66 @@ export function createFxSystem(scene) {
     }
   }
 
+  // Expanding floor shockwave rings for step-on Time Freeze bursts
+  const shockRings = [];
+  const ringGeo = new THREE.RingGeometry(0.45, 0.72, 32);
+
+  function burstIceFreeze(x, z) {
+    // 1. Expanding icy blue shockwave ring right beneath the player's feet
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: '#7dd3fc',
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(x, 0.08, z);
+    ring.scale.setScalar(0.5);
+    scene.add(ring);
+    shockRings.push({ mesh: ring, mat: ringMat, life: 0, maxLife: 0.72 });
+
+    // 2. Burst of crisp ice crystal shards & frost puffs fanning outward
+    const iceCols = ['#e0f2fe', '#7dd3fc', '#38bdf8', '#bae6fd'];
+    for (let i = 0; i < 22; i++) {
+      const a = (i / 22) * Math.PI * 2 + (Math.random() - 0.5) * 0.25;
+      const spd = 2.6 + Math.random() * 3.8;
+      spawn({
+        x: x + Math.cos(a) * 0.22,
+        y: 0.28 + Math.random() * 0.25,
+        z: z + Math.sin(a) * 0.22,
+        vx: Math.cos(a) * spd,
+        vy: 2.2 + Math.random() * 2.8,
+        vz: Math.sin(a) * spd,
+        life: 0.65 + Math.random() * 0.45,
+        scale: 0.85 + Math.random() * 0.55,
+        grow: 0.65,
+        gravity: 6.2,
+        color: iceCols[i % iceCols.length],
+        rotSpeed: 8 + Math.random() * 5,
+      });
+    }
+  }
+
   function update(dt) {
+    // Animate expanding ice shockwave rings
+    for (let i = shockRings.length - 1; i >= 0; i--) {
+      const r = shockRings[i];
+      r.life += dt;
+      if (r.life >= r.maxLife) {
+        scene.remove(r.mesh);
+        r.mat.dispose();
+        shockRings.splice(i, 1);
+        continue;
+      }
+      const u = r.life / r.maxLife;
+      const ease = 1 - Math.pow(1 - u, 3);
+      r.mesh.scale.setScalar(0.5 + ease * 7.2);
+      r.mat.opacity = (1 - u) * 0.92;
+    }
+
     for (let i = 0; i < MAX_PARTICLES; i++) {
       const p = pool[i];
       if (!p.active) continue;
@@ -218,6 +277,7 @@ export function createFxSystem(scene) {
     burstDash,
     burstFoam,
     burstServeConfetti,
+    burstIceFreeze,
     update,
   };
 }
