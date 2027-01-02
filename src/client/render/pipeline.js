@@ -58,7 +58,7 @@ export class KitchenPipeline {
             occ += smoothstep(0.05, 0.32, diff) * (1.0 - smoothstep(0.65, 1.65, diff));
           }
         }
-        float ao = clamp(1.0 - occ * 0.165, 0.36, 1.0);
+        float ao = clamp(1.0 - occ * 0.21, 0.30, 1.0);
         gl_FragColor = vec4(ao, ao, ao, 1.0);
       }`,
       {
@@ -81,7 +81,7 @@ export class KitchenPipeline {
         vec3 c = min(texture2D(uC, vUv + o * uPx).rgb, vec3(16.0));
         if (uFirst > 0.5) {
           float lum = max(c.r, max(c.g, c.b));
-          c *= smoothstep(1.65, 2.85, lum);
+          c *= smoothstep(2.15, 3.45, lum);
         }
         return c;
       }
@@ -165,19 +165,20 @@ export class KitchenPipeline {
         col += texture2D(uB, vUv).rgb * uBloom;
 
         col = agxTone(col * uExposure);
-        // Linear -> sRGB
+        // Linear -> sRGB with gentle shadow depth curve so darks stay rich & never look milky/washed out
         col = mix(col * 12.92, 1.055 * pow(max(col, vec3(1e-5)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), col));
+        col = pow(max(col, vec3(0.0)), vec3(1.10));
 
         // Rich Pixar/Overcooked vibrance + crisp warm-cool split-tone color grading
         float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-        float satBoost = 1.32 - 0.1 * lum;
+        float satBoost = 1.26 - 0.08 * lum;
         col = mix(vec3(lum), col, satBoost);
-        vec3 shadowTint = vec3(-0.028, -0.014, 0.036);
-        vec3 highlightTint = vec3(0.044, 0.016, -0.030);
-        col += mix(shadowTint, highlightTint, smoothstep(0.16, 0.76, lum));
+        vec3 shadowTint = vec3(-0.022, -0.012, 0.028);
+        vec3 highlightTint = vec3(0.032, 0.012, -0.022);
+        col += mix(shadowTint, highlightTint, smoothstep(0.18, 0.78, lum));
 
-        // Punchy filmic S-curve contrast
-        col = mix(col, col * col * (3.0 - 2.0 * col), 0.56);
+        // Balanced filmic S-curve contrast (preserves detail in both highlights & shadows)
+        col = mix(col, col * col * (3.0 - 2.0 * col), 0.42);
 
         // Cozy vignette (pulses softly red during final 30s panic!)
         float vig = dot(d * vec2(1.04, 1.1), d * vec2(1.04, 1.1));
@@ -191,8 +192,8 @@ export class KitchenPipeline {
         uC: { value: null },
         uB: { value: null },
         uAO: { value: null },
-        uBloom: { value: 0.16 },
-        uExposure: { value: 0.58 },
+        uBloom: { value: 0.11 },
+        uExposure: { value: 0.46 },
         uTime: { value: 0 },
         uPanic: { value: 0 },
       }

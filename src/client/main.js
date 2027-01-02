@@ -51,7 +51,7 @@ renderer.setPixelRatio(getDpr());
 const pipeline = new KitchenPipeline(renderer, initW, initH);
 const scene = new THREE.Scene();
 scene.environment = makeStudioEnv(renderer);
-scene.environmentIntensity = 0.35;
+scene.environmentIntensity = 0.28;
 
 const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.5, 95);
 const baseCamPos = new THREE.Vector3(0, 18.8, 17.0);
@@ -166,7 +166,7 @@ function loadStageScene(levelId, difficulty = currentDifficulty) {
   scene.fog = new THREE.Fog(new THREE.Color(th.trimColor).multiplyScalar(0.5), 58, 115);
   hemiLight.color.set(th.hemiSky);
   hemiLight.groundColor.set(th.hemiGround);
-  hemiLight.intensity = 0.42;
+  hemiLight.intensity = 0.30;
   sunLight.color.set(th.sunColor);
   sunLight.intensity = th.sunIntensity;
   fillLight.color.set(th.fillColor);

@@ -39,9 +39,10 @@ export function getStageEnvironmentGLB(levelId, onReady = null) {
                 const mats = Array.isArray(c.material) ? c.material : [c.material];
                 for (const m of mats) {
                   if (m.map) m.map.anisotropy = 8;
+                  if ('envMapIntensity' in m) m.envMapIntensity = 0.62;
                   if (m.emissiveIntensity && m.emissiveIntensity > 1) {
                     // Tune Blender EEVEE emission strength cleanly for our HDR AgX bloom pass
-                    m.emissiveIntensity = Math.min(2.4, m.emissiveIntensity * 0.45);
+                    m.emissiveIntensity = Math.min(2.2, m.emissiveIntensity * 0.42);
                   }
                 }
               }
