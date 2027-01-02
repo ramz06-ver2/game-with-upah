@@ -62,14 +62,14 @@ camera.lookAt(baseCamLook);
 function updateCameraFraming() {
   if (!parsedGrid) return;
   const aspect = Math.max(0.75, window.innerWidth / Math.max(1, window.innerHeight));
-  // Expand width margin cleanly when stage has dual (left + right) serving windows with 3D customers
-  const sideMargin = hasDualServing ? 7.6 : 5.2;
+  // Expand framing slightly so the themed Blender outer world (pergola, 5 mall shops, 3 ballroom chandeliers) shines
+  const sideMargin = hasDualServing ? 8.0 : 6.0;
   const widthZoom = (parsedGrid.cols * 1.6 + sideMargin) / (aspect * 16.5);
-  const heightZoom = (parsedGrid.rows * 1.6 + 4.0) / 14.2;
+  const heightZoom = (parsedGrid.rows * 1.6 + 5.2) / 14.2;
   const zoom = Math.max(1.0, widthZoom, heightZoom);
-  const centerX = hasDualServing ? 0 : 0.55;
+  const centerX = hasDualServing ? 0 : 0.45;
   baseCamPos.set(centerX, 17.8 * zoom, 15.8 * zoom);
-  baseCamLook.set(centerX, 0.3, 0.25);
+  baseCamLook.set(centerX, 0.2, -0.35);
 }
 
 // Balanced, rich lighting rig (updated per stage theme)
@@ -172,8 +172,9 @@ function loadStageScene(levelId, difficulty = currentDifficulty) {
   fillLight.color.set(th.fillColor);
   fillLight.intensity = th.fillIntensity;
 
-  // Anchor 3D customer queue outside ALL serving windows (supports single or dual left+right windows!)
+  // Anchor 3D customer queue outside ALL serving windows & ground them flush on the outer world floor!
   customerQueue.clear();
+  customerQueue.setGroundY(currentLevelId === 'bistro_sunlit' ? -0.52 : -0.44);
   const serveTiles = parsedGrid.tiles.filter((t) => t.type === TILE_TYPE.SERVING);
   hasDualServing = serveTiles.length > 1;
   if (serveTiles.length > 0) {
@@ -186,7 +187,7 @@ function loadStageScene(levelId, difficulty = currentDifficulty) {
     );
   }
 
-  diorama = buildKitchenDiorama(levelDef, parsedGrid);
+  diorama = buildKitchenDiorama(levelDef, parsedGrid, qualityMode);
   scene.add(diorama.group);
   updateCameraFraming();
 
@@ -834,6 +835,13 @@ const hud = createHud(uiRoot, {
     if (sunLight.shadow.map) {
       sunLight.shadow.map.dispose();
       sunLight.shadow.map = null;
+    }
+    // Rebuild outer environment to match HD vs Lite density cleanly
+    if (parsedGrid) {
+      const levelDef = LEVEL_MAP[currentLevelId];
+      if (diorama) scene.remove(diorama.group);
+      diorama = buildKitchenDiorama(levelDef, parsedGrid, qualityMode);
+      scene.add(diorama.group);
     }
     handleResize();
     return qualityMode;

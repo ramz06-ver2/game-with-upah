@@ -785,31 +785,71 @@ export function createHud(root, actions) {
         `;
       }
     } else {
-      if (hudRefs.lastTutVisible) {
+      const prepLeft = snap.prepTimer || 0;
+      const waveCd = snap.waveCooldown || 0;
+
+      // Show prep countdown (30s) OR between-wave customer cooldown (7s) cleanly in the top banner
+      if (prepLeft > 0) {
+        const pSecs = Math.ceil(prepLeft);
+        if (!hudRefs.lastTutVisible) {
+          hudRefs.lastTutVisible = true;
+          hudRefs.tutorialEl.style.display = 'flex';
+        }
+        const phaseSig = `prep:${pSecs}`;
+        if (phaseSig !== hudRefs.lastTutText) {
+          hudRefs.lastTutText = phaseSig;
+          hudRefs.tutorialEl.innerHTML = `
+            <div class="tut-head">⏳ WAKTU PERSIAPAN • <span>${pSecs} detik</span></div>
+            <div class="tut-body">Siapkan bahan, potong, & panaskan panci sebelum pelanggan pertama datang!</div>
+          `;
+        }
+      } else if (waveCd > 0) {
+        const wSecs = Math.ceil(waveCd);
+        if (!hudRefs.lastTutVisible) {
+          hudRefs.lastTutVisible = true;
+          hudRefs.tutorialEl.style.display = 'flex';
+        }
+        const phaseSig = `wavecd:${snap.waveNumber}:${wSecs}`;
+        if (phaseSig !== hudRefs.lastTutText) {
+          hudRefs.lastTutText = phaseSig;
+          hudRefs.tutorialEl.innerHTML = `
+            <div class="tut-head">☕ JEDA PELANGGAN • <span>${wSecs} detik</span></div>
+            <div class="tut-body">Gelombang #${snap.waveNumber || 1} selesai! Pesanan baru (6–9 menu) segera datang...</div>
+          `;
+        }
+      } else if (hudRefs.lastTutVisible) {
         hudRefs.lastTutVisible = false;
         hudRefs.tutorialEl.style.display = 'none';
       }
-      const secs = Math.ceil(snap.timeLeft);
-      const mins = Math.floor(secs / 60);
-      const rem = secs % 60;
-      const nextText = `${mins}:${String(rem).padStart(2, '0')}`;
+
+      const displaySecs = prepLeft > 0 ? Math.ceil(prepLeft) : Math.ceil(snap.timeLeft);
+      const mins = Math.floor(displaySecs / 60);
+      const rem = displaySecs % 60;
+      const nextText = prepLeft > 0 ? `0:${String(displaySecs).padStart(2, '0')}` : `${mins}:${String(rem).padStart(2, '0')}`;
       if (nextText !== hudRefs.lastTimerText) {
         hudRefs.lastTimerText = nextText;
         hudRefs.timerText.textContent = nextText;
       }
-      const totalDur = snap.durationTotal || (LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0]).duration;
-      const ratio = Math.max(0, Math.min(1, snap.timeLeft / totalDur));
+      const totalDur = prepLeft > 0 ? 30 : snap.durationTotal || (LEVEL_MAP[snap.levelId] || LEVEL_DEFS[0]).duration;
+      const ratio = prepLeft > 0 ? Math.max(0, Math.min(1, prepLeft / 30)) : Math.max(0, Math.min(1, snap.timeLeft / totalDur));
       const nextDash = String(Math.round(264 * (1 - ratio) * 4) / 4);
       if (nextDash !== hudRefs.lastTimerDash) {
         hudRefs.lastTimerDash = nextDash;
         hudRefs.timerRing.setAttribute('stroke-dashoffset', nextDash);
       }
-      const ringCol = snap.timeLeft <= 30 ? '#ef4444' : snap.timeLeft <= 60 ? '#fbbf24' : '#34d399';
+      const ringCol =
+        prepLeft > 0
+          ? '#38bdf8'
+          : snap.timeLeft <= 30
+            ? '#ef4444'
+            : snap.timeLeft <= 60
+              ? '#fbbf24'
+              : '#34d399';
       if (ringCol !== hudRefs.lastTimerColor) {
         hudRefs.lastTimerColor = ringCol;
         hudRefs.timerRing.setAttribute('stroke', ringCol);
       }
-      const isPanic = snap.timeLeft <= 30;
+      const isPanic = prepLeft <= 0 && snap.timeLeft <= 30;
       if (isPanic !== hudRefs.lastTimerPanic) {
         hudRefs.lastTimerPanic = isPanic;
         hudRefs.timerEl.classList.toggle('panic', isPanic);
@@ -823,6 +863,7 @@ export function createHud(root, actions) {
     }
 
     // Order tickets with cartoon customer avatars & cached DOM references (zero per-frame querySelector!)
+    hudRefs.ordersEl.classList.toggle('wave-compact', snap.orders.length >= 6);
     const sig = snap.orders.map((o) => o.id).join(',');
     const orderListChanged = sig !== hudRefs.lastOrderSig;
     if (orderListChanged) {

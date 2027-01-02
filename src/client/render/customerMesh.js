@@ -40,8 +40,13 @@ export function createCustomerQueue(scene) {
   scene.add(container);
 
   let anchors = [{ x: 10.5, z: 1.6, side: 1 }];
+  let groundY = 0;
   const actors = new Map();
   let celebrateQueue = [];
+
+  function setGroundY(y = 0) {
+    groundY = Number(y) || 0;
+  }
 
   function setServingAnchors(list) {
     if (Array.isArray(list) && list.length > 0) {
@@ -96,7 +101,7 @@ export function createCustomerQueue(scene) {
       let rec = actors.get(o.id);
       if (!rec) {
         const actor = makeCustomerActor(o.id, side);
-        actor.root.position.set(tx + side * 2.2, 0, tz);
+        actor.root.position.set(tx + side * 2.2, groundY, tz);
         container.add(actor.root);
         rec = { orderId: o.id, actor, x: tx + side * 2.2, z: tz, side, mood: 'happy', kind: o.kind };
         actors.set(o.id, rec);
@@ -109,7 +114,7 @@ export function createCustomerQueue(scene) {
       rec.mood = getMoodFromRatio(ratio);
       rec.x += (tx - rec.x) * Math.min(1, dt * 6);
       rec.z += (tz - rec.z) * Math.min(1, dt * 6);
-      rec.actor.root.position.set(rec.x, 0, rec.z);
+      rec.actor.root.position.set(rec.x, groundY, rec.z);
 
       const expr = rec.mood === 'angry' ? 'angry' : rec.mood === 'impatient' ? 'hungry' : 'happy';
       applyExpression(rec.actor.model, expr);
@@ -148,7 +153,7 @@ export function createCustomerQueue(scene) {
         kind: o.kind,
         mood: rec.mood,
         x: rec.x,
-        y: 2.55,
+        y: groundY + 2.55,
         z: rec.z,
       });
     });
@@ -173,5 +178,5 @@ export function createCustomerQueue(scene) {
     return activeBubbleAnchors;
   }
 
-  return { setServingAnchor, setServingAnchors, triggerServe, clear, sync };
+  return { setGroundY, setServingAnchor, setServingAnchors, triggerServe, clear, sync };
 }

@@ -227,6 +227,16 @@ export function createAudioSystem() {
         tone(880, 0.11, 'sine', 0.18, 0.6);
         setTimeout(() => tone(1318, 0.16, 'sine', 0.18, 0.6), 90);
         break;
+      case 'wave_start':
+        tone(784, 0.12, 'sine', 0.2, 0.4);
+        setTimeout(() => tone(1046, 0.14, 'sine', 0.2, 0.4), 85);
+        setTimeout(() => tone(1318, 0.22, 'sine', 0.22, 0.4), 170);
+        break;
+      case 'wave_clear':
+        tone(659, 0.12, 'triangle', 0.18, 0);
+        setTimeout(() => tone(880, 0.14, 'triangle', 0.18, 0), 90);
+        setTimeout(() => tone(1174, 0.24, 'sine', 0.2, 0), 180);
+        break;
       case 'customer_angry':
         playCustomerVoice(ev.voice || 'male', 'angry', x);
         break;
