@@ -4,7 +4,10 @@ import { WebSocket } from 'ws';
 import {
   DEFAULT_CHEF_STYLES,
   EMOTE_COOLDOWN,
+  PREP_DURATION,
   SOCIAL_COOLDOWN,
+  WAVE_COOLDOWN,
+  WAVE_SIZES,
   computeLatencyPushShare,
   createKitchenSim,
 } from '../src/shared/kitchenSim.js';
@@ -39,6 +42,7 @@ function stepFor(ctrl, seconds) {
 console.log('1) Testing full soup recipe, serving, combo, dirty plate return & wash...');
 {
   const ctrl = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], {
+    prepDuration: 0,
     rng: () => 0.01, // deterministically pick tomato_soup
   });
   const { sim } = ctrl;
@@ -279,12 +283,14 @@ console.log('6) Testing Normal (1 serving window) vs Hard (2 serving windows + t
 {
   const ctrlNorm = createKitchenSim('burger_express', [{ id: 'p1', name: 'ChefA', color: '#ff0000' }], {
     difficulty: 'normal',
+    prepDuration: 0,
     rng: () => 0.01,
   });
   assert.equal(ctrlNorm.sim.tiles.filter((t) => t.type === TILE_TYPE.SERVING).length, 1, 'Expected 1 serving window in Normal mode');
 
   const ctrl = createKitchenSim('burger_express', [{ id: 'p1', name: 'ChefA', color: '#ff0000' }], {
     difficulty: 'hard',
+    prepDuration: 0,
     rng: () => 0.01, // deterministically pick classic_burger
   });
   const { sim } = ctrl;
@@ -486,6 +492,7 @@ console.log('10) Testing Order Target Victory/Defeat, 6 Emotes, Unified 3s Socia
   // Target victory
   const ctrlWin = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], {
     orderTarget: 2,
+    prepDuration: 0,
     rng: () => 0.01,
   });
   const winServe = ctrlWin.sim.tiles.find((t) => t.type === TILE_TYPE.SERVING);
@@ -505,17 +512,24 @@ console.log('10) Testing Order Target Victory/Defeat, 6 Emotes, Unified 3s Socia
   assert.equal(ctrlWin.sim.victory, true, 'Expected victory=true when orderTarget reached');
 
   // Time-out defeat
-  const ctrlLose = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], { orderTarget: 5 });
+  const ctrlLose = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], {
+    orderTarget: 5,
+    prepDuration: 0,
+  });
   ctrlLose.sim.timeLeft = 0.04;
   ctrlLose.step(0.05);
   assert.equal(ctrlLose.sim.gameOver, true);
   assert.equal(ctrlLose.sim.victory, false, 'Expected victory=false when timer expires');
 
   // Emotes (0.84s CD) & unified social cooldown (3.0s, never drops heldItem!)
-  const ctrlSoc = createKitchenSim('bistro_sunlit', [
-    { id: 'p1', name: 'Attacker', color: '#ff0000' },
-    { id: 'p2', name: 'Target', color: '#0000ff' },
-  ]);
+  const ctrlSoc = createKitchenSim(
+    'bistro_sunlit',
+    [
+      { id: 'p1', name: 'Attacker', color: '#ff0000' },
+      { id: 'p2', name: 'Target', color: '#0000ff' },
+    ],
+    { prepDuration: 0 }
+  );
   const a = ctrlSoc.sim.chefs[0];
   const b = ctrlSoc.sim.chefs[1];
   a.x = 0; a.z = 0; a.rot = Math.PI / 2;
@@ -578,6 +592,96 @@ console.log('10) Testing Order Target Victory/Defeat, 6 Emotes, Unified 3s Socia
     assert.equal(ctrlSoc.sim.orders[0].timeLeft, oBefore, 'Order timer must stay frozen during 0.6s freeze');
   }
   console.log('   OK (1.3-tile throw, grab/shove/bonk anim states, 10s TTL, 0.6s freeze & 10/9 roster verified)');
+}
+
+console.log('11) Testing 30s Prep Phase, Random 6-9 Wave Rows & 7s Customer Cooldown...');
+{
+  assert.equal(PREP_DURATION, 30.0, 'Prep duration must be 30s');
+  assert.equal(WAVE_COOLDOWN, 7.0, 'Wave cooldown must be 7s');
+  assert.deepEqual(WAVE_SIZES, [6, 7, 8, 9], 'Wave sizes must be [6, 7, 8, 9]');
+
+  // Verify random wave picks across [6, 7, 8, 9]
+  const seenSizes = new Set();
+  for (const rVal of [0.05, 0.3, 0.55, 0.85]) {
+    const c = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'A', color: '#ff0000' }], {
+      prepDuration: 0,
+      rng: () => rVal,
+    });
+    seenSizes.add(c.sim.orders.length);
+  }
+  assert.deepEqual([...seenSizes].sort((a, b) => a - b), [6, 7, 8, 9], 'All wave sizes 6,7,8,9 must be reachable');
+
+  // Verify full 30s prep -> Wave 1 -> wait until all cleared -> 7s cooldown -> Wave 2
+  const ctrl = createKitchenSim('bistro_sunlit', [{ id: 'p1', name: 'PrepChef', color: '#ff0000' }], {
+    orderTarget: 20, // high target so Wave 1 clearing triggers Wave 2 instead of victory
+    rng: () => 0.01, // picks waveSize=6 and tomato_soup
+  });
+  const { sim } = ctrl;
+  const fullShift = sim.timeLeft;
+  assert.equal(sim.prepTimer, 30.0, 'Match must start with 30s prepTimer');
+  assert.equal(sim.orders.length, 0, 'No orders may exist during 30s prep phase');
+
+  // Advance 20s into prep: still 0 orders and shift clock still paused at full duration!
+  stepFor(ctrl, 20.0);
+  assert.ok(sim.prepTimer > 9.5 && sim.prepTimer < 10.5, `Expected ~10s prep left, got ${sim.prepTimer}`);
+  assert.equal(sim.orders.length, 0, 'Still 0 orders while prepTimer > 0');
+  assert.equal(sim.timeLeft, fullShift, 'Main shift timer must remain paused during prep');
+
+  // Finish remaining 10s of prep -> Wave 1 spawns (6 orders)!
+  stepFor(ctrl, 10.2);
+  assert.equal(sim.prepTimer, 0, 'prepTimer should reach 0');
+  assert.equal(sim.waveNumber, 1, 'Wave 1 should start right after 30s prep');
+  assert.equal(sim.orders.length, 6, 'Wave 1 should have 6 orders');
+
+  // Serve 5 of the 6 orders -> NO new orders should spawn while 1 remains!
+  const serveTile = sim.tiles.find((t) => t.type === TILE_TYPE.SERVING);
+  for (let i = 0; i < 5; i++) {
+    sim.chefs[0].heldItem = {
+      id: 900 + i,
+      kind: 'plate',
+      dirty: false,
+      washProgress: 1,
+      contents: [
+        { type: 'tomato', state: 'cooked' },
+        { type: 'tomato', state: 'cooked' },
+        { type: 'tomato', state: 'cooked' },
+      ],
+    };
+    faceTile(sim, sim.chefs[0], serveTile);
+    ctrl.triggerAction('p1', 'interact');
+    stepFor(ctrl, 0.25);
+  }
+  assert.equal(sim.orders.length, 1, 'Must wait until wave finishes; no mid-wave spawns allowed');
+  assert.equal(sim.waveCooldown, 0, 'Cooldown must not start while orders remain');
+
+  // Serve the 6th (last) order of Wave 1 -> 7s customer cooldown starts!
+  sim.chefs[0].heldItem = {
+    id: 999,
+    kind: 'plate',
+    dirty: false,
+    washProgress: 1,
+    contents: [
+      { type: 'tomato', state: 'cooked' },
+      { type: 'tomato', state: 'cooked' },
+      { type: 'tomato', state: 'cooked' },
+    ],
+  };
+  faceTile(sim, sim.chefs[0], serveTile);
+  ctrl.triggerAction('p1', 'interact');
+  assert.equal(sim.orders.length, 0, 'Wave 1 completely cleared');
+  assert.equal(sim.waveCooldown, 7.0, '7s customer cooldown must start immediately after wave clears');
+
+  // Advance 5s into cooldown -> still 0 orders
+  stepFor(ctrl, 5.0);
+  assert.equal(sim.orders.length, 0, 'No orders during 7s customer cooldown');
+  assert.ok(sim.waveCooldown > 1.8 && sim.waveCooldown < 2.2, `Expected ~2s cooldown left, got ${sim.waveCooldown}`);
+
+  // Finish remaining 2s -> Wave 2 spawns!
+  stepFor(ctrl, 2.2);
+  assert.equal(sim.waveCooldown, 0);
+  assert.equal(sim.waveNumber, 2, 'Wave 2 must spawn right after 7s cooldown');
+  assert.ok(sim.orders.length >= 6 && sim.orders.length <= 9, `Expected 6-9 orders in Wave 2, got ${sim.orders.length}`);
+  console.log(`   OK (30s prep, random 6-9 waves, wait-until-clear & 7s cooldown -> Wave 2=${sim.orders.length} verified)`);
 }
 
 console.log('\nALL TESTS PASSED!');

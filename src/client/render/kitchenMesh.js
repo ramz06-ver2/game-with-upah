@@ -11,8 +11,9 @@ import {
 } from './textures.js';
 import { createIngredientMesh, createItemMesh, getItemVisualKey } from './foodMesh.js';
 import { cloneKitchenAsset, getKitchenAssetSize } from './assets.js';
+import { buildStageEnvironment } from './environments.js';
 
-export function buildKitchenDiorama(levelDef, parsedGrid) {
+export function buildKitchenDiorama(levelDef, parsedGrid, qualityMode = 'hd') {
   const { rows, cols, tiles } = parsedGrid;
   const theme = levelDef.theme;
   const group = new THREE.Group();
@@ -157,115 +158,9 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
   floor.receiveShadow = true;
   group.add(floor);
 
-  // Warm wooden diorama plinth underneath
-  const plinth = new THREE.Mesh(
-    new THREE.BoxGeometry(worldW + 1.6, 1.4, worldD + 1.6),
-    new THREE.MeshStandardMaterial({ color: '#3b2416', roughness: 0.8 })
-  );
-  plinth.position.y = -1.1;
-  plinth.receiveShadow = true;
-  group.add(plinth);
-
-  // Subtle decorative outer world table/counter background
-  const outerGround = new THREE.Mesh(
-    new THREE.PlaneGeometry(140, 140),
-    new THREE.MeshStandardMaterial({ color: theme.trimColor, roughness: 0.95 })
-  );
-  outerGround.rotation.x = -Math.PI / 2;
-  outerGround.position.y = -1.82;
-  group.add(outerGround);
-
-  // --- Sunlit Bistro Back Wall & Windows
-  const wallH = 5.4;
-  const backWall = new THREE.Mesh(new THREE.BoxGeometry(worldW + 1.4, wallH, 0.45), wallMat);
-  backWall.position.set(0, wallH * 0.5 - 0.1, -worldD * 0.5 - 0.45);
-  backWall.receiveShadow = true;
-  group.add(backWall);
-
-  // Wooden wainscoting trim along lower wall
-  const wainscot = new THREE.Mesh(new THREE.BoxGeometry(worldW + 1.45, 1.7, 0.52), trimMat);
-  wainscot.position.set(0, 0.78, -worldD * 0.5 - 0.45);
-  group.add(wainscot);
-
-  // Sunlit arched windows casting golden warmth
-  const winCount = 3;
-  const winGlowMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(theme.sunColor).multiplyScalar(1.05) });
-  for (let i = 0; i < winCount; i++) {
-    const wx = ((i - (winCount - 1) / 2) / winCount) * (worldW - 1.5);
-    const frame = new THREE.Group();
-    frame.position.set(wx, 3.1, -worldD * 0.5 - 0.21);
-
-    const glass = new THREE.Mesh(new THREE.PlaneGeometry(2.6, 2.2), winGlowMat);
-    frame.add(glass);
-
-    const topF = new THREE.Mesh(new THREE.BoxGeometry(2.86, 0.18, 0.18), trimMat);
-    topF.position.y = 1.15;
-    const botF = topF.clone();
-    botF.position.y = -1.15;
-    const leftF = new THREE.Mesh(new THREE.BoxGeometry(0.18, 2.48, 0.18), trimMat);
-    leftF.position.x = -1.34;
-    const rightF = leftF.clone();
-    rightF.position.x = 1.34;
-    const mullionV = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.2, 0.1), trimMat);
-    const mullionH = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.08, 0.1), trimMat);
-    frame.add(topF, botF, leftF, rightF, mullionV, mullionH);
-    group.add(frame);
-  }
-
-  // Hanging copper pans & shelf decor on back wall
-  const copperMat = new THREE.MeshStandardMaterial({ color: '#d97745', metalness: 0.85, roughness: 0.24 });
-  for (const side of [-1, 1]) {
-    const rack = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 2.2, 8), darkMetalMat);
-    rack.rotation.z = Math.PI / 2;
-    rack.position.set(side * (worldW * 0.34), 3.3, -worldD * 0.5 - 0.08);
-    group.add(rack);
-    for (let k = -1; k <= 1; k++) {
-      const pan = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.21, 0.07, 16), copperMat);
-      pan.rotation.x = Math.PI / 2;
-      pan.position.set(rack.position.x + k * 0.62, 2.8, rack.position.z);
-      group.add(pan);
-      const h = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.42, 0.04), darkMetalMat);
-      h.position.set(pan.position.x, 3.12, pan.position.z);
-      group.add(h);
-    }
-  }
-
-  // Corner potted herbs for lively cozy silhouette
-  const potMat = new THREE.MeshStandardMaterial({ color: '#c2593f', roughness: 0.65 });
-  const herbMat = new THREE.MeshStandardMaterial({ color: '#22c55e', roughness: 0.55 });
-  for (const sx of [-1, 1]) {
-    const plant = new THREE.Group();
-    plant.position.set(sx * (worldW * 0.5 + 0.35), 0.15, -worldD * 0.5 - 0.25);
-    const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.3, 0.65, 14), potMat);
-    pot.position.y = 0.32;
-    pot.castShadow = true;
-    plant.add(pot);
-    for (let i = 0; i < 6; i++) {
-      const a = (i / 6) * Math.PI * 2;
-      const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 1), herbMat);
-      puff.position.set(Math.cos(a) * 0.18, 0.8 + (i % 2) * 0.16, Math.sin(a) * 0.18);
-      puff.castShadow = true;
-      plant.add(puff);
-    }
-    group.add(plant);
-  }
-
-  // Warm pendant lamps glowing subtly overhead (non-shadow decorative + bloom accents)
-  const lampBulbMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 2.4, 1.3) });
-  for (const lx of [-worldW * 0.28, 0, worldW * 0.28]) {
-    const lamp = new THREE.Group();
-    lamp.position.set(lx, 5.1, -worldD * 0.5 + 0.9);
-    const shade = new THREE.Mesh(
-      new THREE.ConeGeometry(0.55, 0.45, 16, 1, true),
-      new THREE.MeshStandardMaterial({ color: '#2b2d42', roughness: 0.45, side: THREE.DoubleSide })
-    );
-    const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 10), lampBulbMat);
-    bulb.position.y = -0.18;
-    const cord = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 2.2, 6), darkMetalMat);
-    cord.position.y = 1.2;
-    lamp.add(shade, bulb, cord);
-    group.add(lamp);
-  }
+  // --- Rich Themed Outer World Environment (Garden Cafe / Mall Atrium + Upper Walkway / Luxury Ballroom + Upper Walkway)
+  const stageEnv = buildStageEnvironment(levelDef.id, worldW, worldD, qualityMode);
+  group.add(stageEnv.group);
 
   // --- Stations & Tile visual anchors
   const tileVisuals = [];
@@ -713,10 +608,14 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
 
   // Cached dynamic tile state to skip redundant Map rebuilds & key checks on unchanged snapshots
   let lastSnapshotRef = null;
+  let lastEnvTime = -1;
   const cachedDynMap = new Map();
 
   function syncSnapshot(snapshot, activeTargetTileIdx, time, liveChefs = null) {
-    // Always run cheap GPU/uniform animations every frame
+    // Always run cheap GPU/uniform & themed outer environment animations every frame
+    const envDt = lastEnvTime >= 0 ? Math.min(0.05, Math.max(0, time - lastEnvTime)) : 0.016;
+    lastEnvTime = time;
+    stageEnv.update(envDt, time);
     for (const wm of waterMeshes) wm.uniforms.uTime.value = time;
     for (const cm of conveyorMats) {
       cm.mat.map.offset.x = -time * 0.55 * cm.dir;

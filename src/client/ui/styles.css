@@ -698,6 +698,38 @@ body {
   overflow: visible;
 }
 
+.hud-orders.wave-compact {
+  gap: 6px;
+  max-width: calc(100vw - 230px);
+}
+
+.hud-orders.wave-compact .order-ticket {
+  width: clamp(92px, calc((100vw - 290px) / 9), 118px);
+  padding-top: 17px;
+  border-radius: 12px;
+}
+
+.hud-orders.wave-compact .customer-avatar {
+  width: 34px;
+  height: 34px;
+  top: -17px;
+}
+
+.hud-orders.wave-compact .order-title {
+  font-size: 10.5px;
+}
+
+.hud-orders.wave-compact .order-pts {
+  font-size: 9.5px;
+  padding: 1px 5px;
+}
+
+.hud-orders.wave-compact .ing-chip {
+  width: 22px;
+  height: 22px;
+  font-size: 13px;
+}
+
 .order-ticket {
   position: relative;
   width: 148px;

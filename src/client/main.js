@@ -187,7 +187,7 @@ function loadStageScene(levelId, difficulty = currentDifficulty) {
     );
   }
 
-  diorama = buildKitchenDiorama(levelDef, parsedGrid);
+  diorama = buildKitchenDiorama(levelDef, parsedGrid, qualityMode);
   scene.add(diorama.group);
   updateCameraFraming();
 
@@ -224,7 +224,7 @@ onKitchenAssetsReady(() => {
     // Hot-swap diorama without disturbing active chefs, interpolation buffers, or timers
     const levelDef = LEVEL_MAP[currentLevelId];
     if (diorama) scene.remove(diorama.group);
-    diorama = buildKitchenDiorama(levelDef, parsedGrid);
+    diorama = buildKitchenDiorama(levelDef, parsedGrid, qualityMode);
     scene.add(diorama.group);
     for (const m of floorItemMeshes.values()) scene.remove(m.mesh);
     floorItemMeshes.clear();
@@ -857,6 +857,13 @@ const hud = createHud(uiRoot, {
     if (sunLight.shadow.map) {
       sunLight.shadow.map.dispose();
       sunLight.shadow.map = null;
+    }
+    // Rebuild outer environment to match HD vs Lite density cleanly
+    if (parsedGrid) {
+      const levelDef = LEVEL_MAP[currentLevelId];
+      if (diorama) scene.remove(diorama.group);
+      diorama = buildKitchenDiorama(levelDef, parsedGrid, qualityMode);
+      scene.add(diorama.group);
     }
     handleResize();
     return qualityMode;
