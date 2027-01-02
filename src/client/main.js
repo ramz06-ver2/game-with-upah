@@ -13,6 +13,7 @@ import { INGREDIENTS } from '../shared/recipes.js';
 import { KitchenPipeline } from './render/pipeline.js';
 import { makeStudioEnv } from './render/textures.js';
 import { buildKitchenDiorama } from './render/kitchenMesh.js';
+import { loadKitchenAssets, onKitchenAssetsReady } from './render/assets.js';
 import { createChefMesh } from './render/chefMesh.js';
 import { CHEF_IDS } from './render/characters.js';
 import { createCustomerQueue } from './render/customerMesh.js';
@@ -213,6 +214,28 @@ function clearPreviewChefs() {
 }
 
 loadStageScene(currentLevelId);
+
+// Preload Blender-authored PBR assets in background and seamlessly upgrade diorama when ready
+onKitchenAssetsReady(() => {
+  if (!parsedGrid) return;
+  if (screenState === 'menu') {
+    loadStageScene(currentLevelId, currentDifficulty);
+  } else {
+    // Hot-swap diorama without disturbing active chefs, interpolation buffers, or timers
+    const levelDef = LEVEL_MAP[currentLevelId];
+    if (diorama) scene.remove(diorama.group);
+    diorama = buildKitchenDiorama(levelDef, parsedGrid);
+    scene.add(diorama.group);
+    for (const m of floorItemMeshes.values()) scene.remove(m.mesh);
+    floorItemMeshes.clear();
+    for (const m of projectileMeshes.values()) scene.remove(m.mesh);
+    projectileMeshes.clear();
+    for (const cm of chefMeshes.values()) {
+      if (cm.state) cm.state.heldKey = '__refresh__';
+    }
+  }
+});
+loadKitchenAssets();
 
 function handleEvents(events) {
   for (const ev of events) {

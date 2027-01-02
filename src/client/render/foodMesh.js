@@ -1,5 +1,7 @@
 // Procedural 3D meshes for all ingredients, cookware, plates, assembled dishes, and fire extinguisher
+// Uses Blender-authored KitchenChaos PBR models when loaded, with full procedural fallbacks.
 import * as THREE from 'three';
+import { cloneKitchenAsset, getKitchenAssetSize } from './assets.js';
 
 const matCache = new Map();
 const texCache = new Map();
@@ -539,6 +541,11 @@ export function createIngredientMesh(type, state = 'raw') {
 
   if (type === 'tomato') {
     if (state === 'raw') {
+      const fbx = cloneKitchenAsset('tomato_raw');
+      if (fbx) {
+        g.add(fbx);
+        return g;
+      }
       const skinMat = physMat('tomatoSkinHD', {
         color: '#ffffff',
         map: getTomatoSkinTexture(),
@@ -595,6 +602,13 @@ export function createIngredientMesh(type, state = 'raw') {
       dew2.position.set(0.182, 0.316, 0.104);
       g.add(dew1, dew2);
     } else {
+      if (!isBurned) {
+        const fbx = cloneKitchenAsset('tomato_sliced');
+        if (fbx) {
+          g.add(fbx);
+          return g;
+        }
+      }
       // Chopped or burned tomato slices (juicy radial seed chambers or matte charred)
       const sliceGeo = cachedGeo('tomatoSliceHDGeo', () => new THREE.CylinderGeometry(0.19, 0.19, 0.052, 24));
       const sliceMats = getTomatoSliceMaterials(isBurned);
@@ -644,6 +658,12 @@ export function createIngredientMesh(type, state = 'raw') {
       }
     }
   } else if (type === 'lettuce') {
+    const fbxName = state === 'raw' ? 'lettuce_raw' : 'lettuce_sliced';
+    const fbx = cloneKitchenAsset(fbxName);
+    if (fbx) {
+      g.add(fbx);
+      return g;
+    }
     const lMat = stdMat('lettuce', { color: '#22c55e', roughness: 0.52 });
     const lLight = stdMat('lettuceLight', { color: '#4ade80', roughness: 0.55 });
     if (state === 'raw') {
@@ -666,6 +686,12 @@ export function createIngredientMesh(type, state = 'raw') {
       }
     }
   } else if (type === 'meat') {
+    const fbxName = state === 'raw' || state === 'chopped' ? 'meat_raw' : state === 'cooked' ? 'meat_cooked' : 'meat_burned';
+    const fbx = cloneKitchenAsset(fbxName);
+    if (fbx) {
+      g.add(fbx);
+      return g;
+    }
     if (state === 'raw') {
       // Sculpted organic ribeye/steak slab with glossy marbling & curved fat rim
       const steakShape = new THREE.Shape();
@@ -714,6 +740,14 @@ export function createIngredientMesh(type, state = 'raw') {
       g.add(patty);
     }
   } else if (type === 'bun') {
+    const botFbx = cloneKitchenAsset('bread_bottom');
+    const topFbx = cloneKitchenAsset('bread_top');
+    if (botFbx && topFbx) {
+      const botH = getKitchenAssetSize('bread_bottom')?.y ?? 0.1;
+      topFbx.position.y = botH * 0.9;
+      g.add(botFbx, topFbx);
+      return g;
+    }
     const bunMat = stdMat('bun', { color: '#e6a84c', roughness: 0.65 });
     const bot = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.24, 0.09, 18), bunMat);
     bot.position.y = 0.05;
@@ -733,6 +767,11 @@ export function createIngredientMesh(type, state = 'raw') {
       g.add(seed);
     }
   } else if (type === 'cheese') {
+    const fbx = cloneKitchenAsset(state === 'raw' ? 'cheese_raw' : 'cheese_sliced');
+    if (fbx) {
+      g.add(fbx);
+      return g;
+    }
     if (state === 'raw') {
       const cRawMat = stdMat('cheeseRaw', { color: '#facc15', roughness: 0.38 });
       const wedge = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.18, 3), cRawMat);
@@ -810,7 +849,17 @@ export function createCookwareMesh(kind, steelTex) {
     liquid.name = 'liquid';
     g.add(liquid);
   } else {
-    // Frying pan
+    // Frying pan (prefer Blender PBR asset)
+    const panFbx = cloneKitchenAsset('pan');
+    if (panFbx) {
+      g.add(panFbx);
+      const slot = new THREE.Group();
+      slot.position.set(0, 0.08, 0);
+      slot.name = 'panSlot';
+      g.add(slot);
+      return g;
+    }
+    // Procedural fallback frying pan
     const panMat = stdMat('panDark', { color: '#272c35', metalness: 0.72, roughness: 0.36 });
     const base = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.33, 0.11, 24), panMat);
     base.position.y = 0.06;
@@ -841,43 +890,65 @@ export function createCookwareMesh(kind, steelTex) {
 export function createPlateMesh(plateState) {
   const g = new THREE.Group();
   const isDirty = plateState.dirty;
-  const ceramic = physMat(isDirty ? 'plateDirty' : 'plateClean', {
-    color: isDirty ? '#b8a99a' : '#ffffff',
-    roughness: isDirty ? 0.65 : 0.12,
-    metalness: 0.02,
-    clearcoat: isDirty ? 0.1 : 1.0,
-    clearcoatRoughness: 0.08,
-  });
+  let plateTopY = 0.06;
 
-  const rimPts = [
-    new THREE.Vector2(0, 0),
-    new THREE.Vector2(0.28, 0),
-    new THREE.Vector2(0.42, 0.06),
-    new THREE.Vector2(0.45, 0.09),
-    new THREE.Vector2(0.41, 0.1),
-    new THREE.Vector2(0.26, 0.045),
-    new THREE.Vector2(0, 0.045),
-  ];
-  const dish = new THREE.Mesh(new THREE.LatheGeometry(rimPts, 24), ceramic);
-  dish.castShadow = true;
-  dish.receiveShadow = true;
-  g.add(dish);
+  const plateFbx = cloneKitchenAsset('plate');
+  if (plateFbx) {
+    if (isDirty) {
+      // Slightly darken dirty ceramic without mutating shared PBR material
+      plateFbx.traverse((c) => {
+        if (c.isMesh) {
+          c.material = physMat('plateDirtyFBX', {
+            color: '#b8a99a',
+            roughness: 0.65,
+            metalness: 0.02,
+            clearcoat: 0.1,
+            clearcoatRoughness: 0.25,
+          });
+        }
+      });
+    }
+    g.add(plateFbx);
+    plateTopY = Math.max(0.05, (getKitchenAssetSize('plate')?.y ?? 0.09) * 0.62);
+  } else {
+    const ceramic = physMat(isDirty ? 'plateDirty' : 'plateClean', {
+      color: isDirty ? '#b8a99a' : '#ffffff',
+      roughness: isDirty ? 0.65 : 0.12,
+      metalness: 0.02,
+      clearcoat: isDirty ? 0.1 : 1.0,
+      clearcoatRoughness: 0.08,
+    });
 
-  // Subtle decorative stripe on rim
-  const stripe = new THREE.Mesh(
-    new THREE.TorusGeometry(0.39, 0.012, 8, 24),
-    stdMat('plateRim', { color: isDirty ? '#78716c' : '#3b82f6', roughness: 0.25 })
-  );
-  stripe.rotation.x = Math.PI / 2;
-  stripe.position.y = 0.082;
-  g.add(stripe);
+    const rimPts = [
+      new THREE.Vector2(0, 0),
+      new THREE.Vector2(0.28, 0),
+      new THREE.Vector2(0.42, 0.06),
+      new THREE.Vector2(0.45, 0.09),
+      new THREE.Vector2(0.41, 0.1),
+      new THREE.Vector2(0.26, 0.045),
+      new THREE.Vector2(0, 0.045),
+    ];
+    const dish = new THREE.Mesh(new THREE.LatheGeometry(rimPts, 24), ceramic);
+    dish.castShadow = true;
+    dish.receiveShadow = true;
+    g.add(dish);
+
+    // Subtle decorative stripe on rim
+    const stripe = new THREE.Mesh(
+      new THREE.TorusGeometry(0.39, 0.012, 8, 24),
+      stdMat('plateRim', { color: isDirty ? '#78716c' : '#3b82f6', roughness: 0.25 })
+    );
+    stripe.rotation.x = Math.PI / 2;
+    stripe.position.y = 0.082;
+    g.add(stripe);
+  }
 
   if (isDirty) {
     const stainMat = stdMat('stain', { color: '#6b4c35', roughness: 0.75 });
     for (let i = 0; i < 4; i++) {
       const a = i * 1.65;
       const blot = new THREE.Mesh(new THREE.CylinderGeometry(0.09 + (i % 2) * 0.04, 0.09, 0.01, 10), stainMat);
-      blot.position.set(Math.cos(a) * 0.14, 0.052, Math.sin(a) * 0.14);
+      blot.position.set(Math.cos(a) * 0.14, plateTopY + 0.005, Math.sin(a) * 0.14);
       g.add(blot);
     }
     return g;
@@ -918,6 +989,54 @@ export function createPlateMesh(plateState) {
   // Check if burger (has bun)
   const hasBun = contents.some((c) => c.type === 'bun');
   if (hasBun) {
+    const botFbx = cloneKitchenAsset('bread_bottom');
+    const topFbx = cloneKitchenAsset('bread_top');
+    if (botFbx && topFbx) {
+      let y = plateTopY;
+      botFbx.position.y = y;
+      g.add(botFbx);
+      y += (getKitchenAssetSize('bread_bottom')?.y ?? 0.09) * 0.85;
+
+      const order = ['lettuce', 'meat', 'cheese', 'tomato'];
+      for (const type of order) {
+        if (!contents.some((c) => c.type === type)) continue;
+        if (type === 'lettuce') {
+          const lf = cloneKitchenAsset('lettuce_flat');
+          if (lf) {
+            lf.position.y = y;
+            g.add(lf);
+            y += Math.max(0.035, (getKitchenAssetSize('lettuce_flat')?.y ?? 0.045) * 0.72);
+          }
+        } else if (type === 'meat') {
+          const mf = cloneKitchenAsset('meat_cooked');
+          if (mf) {
+            mf.position.y = y;
+            g.add(mf);
+            y += Math.max(0.07, (getKitchenAssetSize('meat_cooked')?.y ?? 0.09) * 0.85);
+          }
+        } else if (type === 'cheese') {
+          const cf = cloneKitchenAsset('cheese_sliced');
+          if (cf) {
+            cf.position.y = y;
+            cf.rotation.y = Math.PI / 4;
+            g.add(cf);
+            y += Math.max(0.025, (getKitchenAssetSize('cheese_sliced')?.y ?? 0.032) * 0.75);
+          }
+        } else if (type === 'tomato') {
+          const tf = cloneKitchenAsset('tomato_sliced');
+          if (tf) {
+            tf.position.y = y;
+            g.add(tf);
+            y += Math.max(0.038, (getKitchenAssetSize('tomato_sliced')?.y ?? 0.048) * 0.75);
+          }
+        }
+      }
+
+      topFbx.position.y = y;
+      g.add(topFbx);
+      return g;
+    }
+
     const bunMat = stdMat('bun', { color: '#e6a84c', roughness: 0.65 });
     const botBun = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.25, 0.08, 18), bunMat);
     botBun.position.y = 0.09;

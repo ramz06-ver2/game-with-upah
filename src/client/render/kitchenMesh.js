@@ -10,6 +10,7 @@ import {
   makeWoodTextures,
 } from './textures.js';
 import { createIngredientMesh, createItemMesh, getItemVisualKey } from './foodMesh.js';
+import { cloneKitchenAsset, getKitchenAssetSize } from './assets.js';
 
 export function buildKitchenDiorama(levelDef, parsedGrid) {
   const { rows, cols, tiles } = parsedGrid;
@@ -82,8 +83,36 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
     depthWrite: false,
   });
 
-  // Helper: adds crisp beveled cabinet with recessed drawer front & brass pull
-  function addDetailedCabinet(station, withTop = true) {
+  // Compute which cardinal direction a station should face (toward nearest walkable FLOOR tile)
+  const floorTiles = tiles.filter((ft) => ft.type === TILE_TYPE.FLOOR);
+  function getFacingY(tile) {
+    let bestD = Infinity;
+    let bestDx = 0;
+    let bestDz = 1;
+    for (const ft of floorTiles) {
+      const dx = ft.x - tile.x;
+      const dz = ft.z - tile.z;
+      const d = dx * dx + dz * dz;
+      if (d < bestD) {
+        bestD = d;
+        bestDx = dx;
+        bestDz = dz;
+      }
+    }
+    if (Math.abs(bestDx) > Math.abs(bestDz)) return bestDx > 0 ? Math.PI / 2 : -Math.PI / 2;
+    return bestDz >= 0 ? 0 : Math.PI;
+  }
+
+  // Helper: adds Blender PBR ClearCounter (falls back to procedural cabinet with beveled drawer & brass pull)
+  // Returns the exact top surface Y height so props & items rest flush with zero floating/clipping.
+  function addDetailedCabinet(station, withTop = true, variant = 'counter', facingY = 0) {
+    const fbx = withTop ? cloneKitchenAsset(variant) : null;
+    if (fbx) {
+      fbx.rotation.y = facingY;
+      station.add(fbx);
+      return getKitchenAssetSize(variant)?.y ?? 1.04;
+    }
+
     const body = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.955, 0.88, TILE * 0.955), baseMat);
     body.position.y = 0.44;
     body.castShadow = true;
@@ -108,6 +137,7 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
       top.receiveShadow = true;
       station.add(underLip, top);
     }
+    return 1.04;
   }
 
   const worldW = cols * TILE;
@@ -268,131 +298,186 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
       cShadow.position.y = 0.012;
       station.add(cShadow);
 
+      const facingY = getFacingY(t);
+      let stationTopY = 1.04;
+
       if (t.type === TILE_TYPE.COUNTER || t.type === TILE_TYPE.PLATE_RETURN) {
-        addDetailedCabinet(station, true);
+        stationTopY = addDetailedCabinet(station, true, 'counter', facingY);
 
         if (t.type === TILE_TYPE.PLATE_RETURN) {
           const pad = new THREE.Mesh(
             new THREE.CylinderGeometry(0.48, 0.5, 0.05, 24),
             steelMat
           );
-          pad.position.y = 1.07;
+          pad.position.y = stationTopY + 0.025;
           pad.receiveShadow = true;
           station.add(pad);
+          stationTopY += 0.05;
         }
       } else if (t.type === TILE_TYPE.CRATE) {
-        // 3D Slatted wooden crate with raised corner posts & beveled rim
-        const box = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.9, 0.92, TILE * 0.9), crateMat);
-        box.position.y = 0.46;
-        box.castShadow = true;
-        box.receiveShadow = true;
-        station.add(box);
+        const blueCrateFbx = cloneKitchenAsset('counter_blue');
+        if (blueCrateFbx) {
+          blueCrateFbx.rotation.y = facingY;
+          station.add(blueCrateFbx);
+          stationTopY = getKitchenAssetSize('counter_blue')?.y ?? 1.04;
+        } else {
+          // Fallback: 3D Slatted wooden crate with raised corner posts & beveled rim
+          const box = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.9, 0.92, TILE * 0.9), crateMat);
+          box.position.y = 0.46;
+          box.castShadow = true;
+          box.receiveShadow = true;
+          station.add(box);
 
-        // 4 sturdy corner posts
-        for (const cx of [-1, 1]) {
-          for (const cz of [-1, 1]) {
-            const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.98, 0.14), cratePostMat);
-            post.position.set(cx * (TILE * 0.42), 0.49, cz * (TILE * 0.42));
-            post.castShadow = true;
-            station.add(post);
+          // 4 sturdy corner posts
+          for (const cx of [-1, 1]) {
+            for (const cz of [-1, 1]) {
+              const post = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.98, 0.14), cratePostMat);
+              post.position.set(cx * (TILE * 0.42), 0.49, cz * (TILE * 0.42));
+              post.castShadow = true;
+              station.add(post);
+            }
           }
+          // Horizontal wooden slats + top rim frame
+          for (const sy of [0.22, 0.5, 0.78]) {
+            const slat = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.18, TILE * 0.96), crateMat);
+            slat.position.y = sy;
+            station.add(slat);
+          }
+          const lidRim = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.98, 0.09, TILE * 0.98), cratePostMat);
+          lidRim.position.y = 0.96;
+          lidRim.receiveShadow = true;
+          station.add(lidRim);
+          stationTopY = 1.01;
         }
-        // Horizontal wooden slats + top rim frame
-        for (const sy of [0.22, 0.5, 0.78]) {
-          const slat = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.18, TILE * 0.96), crateMat);
-          slat.position.y = sy;
-          station.add(slat);
-        }
-        const lidRim = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.98, 0.09, TILE * 0.98), cratePostMat);
-        lidRim.position.y = 0.96;
-        lidRim.receiveShadow = true;
-        station.add(lidRim);
 
         // Glossy ingredient preview on lid
         const preview = createIngredientMesh(t.ingredient, 'raw');
-        preview.position.y = 1.01;
+        preview.position.y = stationTopY + 0.01;
         preview.scale.setScalar(1.22);
         station.add(preview);
       } else if (t.type === TILE_TYPE.CHOPPING) {
-        addDetailedCabinet(station, true);
+        const counterY = addDetailedCabinet(station, true, 'counter', facingY);
 
-        // Thick cream-oak beveled cutting board
-        const board = new THREE.Mesh(
-          new THREE.BoxGeometry(TILE * 0.78, 0.065, TILE * 0.62),
-          new THREE.MeshStandardMaterial({ color: '#f4dfb8', roughness: 0.6 })
-        );
-        board.position.y = 1.08;
-        board.castShadow = true;
-        board.receiveShadow = true;
-        station.add(board);
+        const boardFbx = cloneKitchenAsset('board');
+        const knifeFbx = cloneKitchenAsset('knife');
+        if (boardFbx) {
+          boardFbx.position.y = counterY;
+          station.add(boardFbx);
+          const boardH = getKitchenAssetSize('board')?.y ?? 0.07;
+          stationTopY = counterY + boardH;
 
-        // Chef knife resting beside the board
-        const knifeGroup = new THREE.Group();
-        knifeGroup.position.set(0.45, 1.13, 0.16);
-        knifeGroup.rotation.y = -0.35;
-        const blade = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.02, 0.42), chromeMat);
-        const khandle = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.035, 0.22, 8), castIronMat);
-        khandle.rotation.x = Math.PI / 2;
-        khandle.position.z = 0.28;
-        knifeGroup.add(blade, khandle);
-        station.add(knifeGroup);
-        vis.knife = knifeGroup;
-      } else if (t.type === TILE_TYPE.STOVE) {
-        const body = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.9, TILE * 0.96), darkMetalMat);
-        body.position.y = 0.45;
-        body.castShadow = true;
-        body.receiveShadow = true;
-        station.add(body);
+          if (knifeFbx) {
+            const knifeWrap = new THREE.Group();
+            knifeWrap.position.set(0.36, stationTopY + 0.02, 0.14);
+            knifeWrap.rotation.y = -0.35;
+            knifeWrap.add(knifeFbx);
+            station.add(knifeWrap);
+            vis.knife = knifeWrap;
+          }
+        } else {
+          // Fallback thick cream-oak beveled cutting board
+          const board = new THREE.Mesh(
+            new THREE.BoxGeometry(TILE * 0.78, 0.065, TILE * 0.62),
+            new THREE.MeshStandardMaterial({ color: '#f4dfb8', roughness: 0.6 })
+          );
+          board.position.y = counterY + 0.035;
+          board.castShadow = true;
+          board.receiveShadow = true;
+          station.add(board);
+          stationTopY = counterY + 0.07;
 
-        // Recessed dark glass oven window + silver handle on front
-        const doorFrame = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.82, 0.52, 0.06), castIronMat);
-        doorFrame.position.set(0, 0.36, TILE * 0.465);
-        const ovenGlass = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.68, 0.36, 0.06), ovenGlassMat);
-        ovenGlass.position.set(0, 0.34, TILE * 0.478);
-        const ovenHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, TILE * 0.62, 10), chromeMat);
-        ovenHandle.rotation.z = Math.PI / 2;
-        ovenHandle.position.set(0, 0.57, TILE * 0.52);
-        station.add(doorFrame, ovenGlass, ovenHandle);
-
-        const top = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.988, 0.14, TILE * 0.988), steelMat);
-        top.position.y = 0.97;
-        top.castShadow = true;
-        top.receiveShadow = true;
-        station.add(top);
-
-        // Dark recessed stove well
-        const well = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.78, 0.03, TILE * 0.78), castIronMat);
-        well.position.y = 1.035;
-        station.add(well);
-
-        // Glowing gas burner ring
-        const burnerMat = new THREE.MeshStandardMaterial({
-          color: '#1e293b',
-          emissive: '#ff5a00',
-          emissiveIntensity: 0.65,
-          roughness: 0.3,
-        });
-        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.045, 10, 24), burnerMat);
-        ring.rotation.x = Math.PI / 2;
-        ring.position.y = 1.055;
-        station.add(ring);
-        vis.burnerMat = burnerMat;
-
-        // 4-prong cast-iron cross grates (matching reference screenshot!)
-        for (let g = 0; g < 2; g++) {
-          const bar = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.74, 0.045, 0.055), castIronMat);
-          bar.position.y = 1.075;
-          bar.rotation.y = (g * Math.PI) / 2 + Math.PI / 4;
-          station.add(bar);
+          // Chef knife resting beside the board
+          const knifeGroup = new THREE.Group();
+          knifeGroup.position.set(0.45, stationTopY + 0.02, 0.16);
+          knifeGroup.rotation.y = -0.35;
+          const blade = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.02, 0.42), chromeMat);
+          const khandle = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.035, 0.22, 8), castIronMat);
+          khandle.rotation.x = Math.PI / 2;
+          khandle.position.z = 0.28;
+          knifeGroup.add(blade, khandle);
+          station.add(knifeGroup);
+          vis.knife = knifeGroup;
         }
+      } else if (t.type === TILE_TYPE.STOVE) {
+        const stoveFbx = cloneKitchenAsset('stove');
+        if (stoveFbx) {
+          const counterY = addDetailedCabinet(station, true, 'counter', facingY);
+          stoveFbx.position.y = counterY;
+          stoveFbx.rotation.y = facingY;
+          station.add(stoveFbx);
+          const stoveH = getKitchenAssetSize('stove')?.y ?? 0.2;
+          stationTopY = counterY + stoveH;
 
-        // 4 chunky brass/silver control knobs along top control panel
-        for (let k = 0; k < 4; k++) {
-          const kx = -0.45 + k * 0.3;
-          const knob = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.062, 0.07, 12), brassMat);
-          knob.rotation.x = Math.PI / 2;
-          knob.position.set(kx, 0.76, TILE * 0.5);
-          station.add(knob);
+          // Subtle glowing burner ring sitting flush atop the sculpted stove burner
+          const burnerMat = new THREE.MeshStandardMaterial({
+            color: '#1e293b',
+            emissive: '#ff5a00',
+            emissiveIntensity: 0.55,
+            roughness: 0.3,
+          });
+          const ring = new THREE.Mesh(new THREE.TorusGeometry(0.28, 0.032, 10, 24), burnerMat);
+          ring.rotation.x = Math.PI / 2;
+          ring.position.y = stationTopY + 0.008;
+          station.add(ring);
+          vis.burnerMat = burnerMat;
+        } else {
+          const body = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.96, 0.9, TILE * 0.96), darkMetalMat);
+          body.position.y = 0.45;
+          body.castShadow = true;
+          body.receiveShadow = true;
+          station.add(body);
+
+          // Recessed dark glass oven window + silver handle on front
+          const doorFrame = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.82, 0.52, 0.06), castIronMat);
+          doorFrame.position.set(0, 0.36, TILE * 0.465);
+          const ovenGlass = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.68, 0.36, 0.06), ovenGlassMat);
+          ovenGlass.position.set(0, 0.34, TILE * 0.478);
+          const ovenHandle = new THREE.Mesh(new THREE.CylinderGeometry(0.026, 0.026, TILE * 0.62, 10), chromeMat);
+          ovenHandle.rotation.z = Math.PI / 2;
+          ovenHandle.position.set(0, 0.57, TILE * 0.52);
+          station.add(doorFrame, ovenGlass, ovenHandle);
+
+          const top = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.988, 0.14, TILE * 0.988), steelMat);
+          top.position.y = 0.97;
+          top.castShadow = true;
+          top.receiveShadow = true;
+          station.add(top);
+
+          // Dark recessed stove well
+          const well = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.78, 0.03, TILE * 0.78), castIronMat);
+          well.position.y = 1.035;
+          station.add(well);
+
+          // Glowing gas burner ring
+          const burnerMat = new THREE.MeshStandardMaterial({
+            color: '#1e293b',
+            emissive: '#ff5a00',
+            emissiveIntensity: 0.65,
+            roughness: 0.3,
+          });
+          const ring = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.045, 10, 24), burnerMat);
+          ring.rotation.x = Math.PI / 2;
+          ring.position.y = 1.055;
+          station.add(ring);
+          vis.burnerMat = burnerMat;
+
+          // 4-prong cast-iron cross grates (matching reference screenshot!)
+          for (let g = 0; g < 2; g++) {
+            const bar = new THREE.Mesh(new THREE.BoxGeometry(TILE * 0.74, 0.045, 0.055), castIronMat);
+            bar.position.y = 1.075;
+            bar.rotation.y = (g * Math.PI) / 2 + Math.PI / 4;
+            station.add(bar);
+          }
+
+          // 4 chunky brass/silver control knobs along top control panel
+          for (let k = 0; k < 4; k++) {
+            const kx = -0.45 + k * 0.3;
+            const knob = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.062, 0.07, 12), brassMat);
+            knob.rotation.x = Math.PI / 2;
+            knob.position.set(kx, 0.76, TILE * 0.5);
+            station.add(knob);
+          }
+          stationTopY = 1.04;
         }
       } else if (t.type === TILE_TYPE.SINK) {
         addDetailedCabinet(station, false);
@@ -517,29 +602,36 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
         beacon.position.set(isLeftSide ? TILE * 0.44 : -TILE * 0.44, 1.05, 0);
         station.add(beacon);
       } else if (t.type === TILE_TYPE.TRASH) {
-        const body = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.56, 0.48, 0.92, 16),
-          new THREE.MeshStandardMaterial({ color: '#475569', metalness: 0.65, roughness: 0.35 })
-        );
-        body.position.y = 0.46;
-        body.castShadow = true;
-        station.add(body);
+        const trashFbx = cloneKitchenAsset('trash');
+        if (trashFbx) {
+          trashFbx.rotation.y = facingY;
+          station.add(trashFbx);
+          stationTopY = getKitchenAssetSize('trash')?.y ?? 1.02;
+        } else {
+          const body = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.56, 0.48, 0.92, 16),
+            new THREE.MeshStandardMaterial({ color: '#475569', metalness: 0.65, roughness: 0.35 })
+          );
+          body.position.y = 0.46;
+          body.castShadow = true;
+          station.add(body);
 
-        const rim = new THREE.Mesh(
-          new THREE.TorusGeometry(0.52, 0.06, 8, 20),
-          new THREE.MeshStandardMaterial({ color: '#ef4444', roughness: 0.4 })
-        );
-        rim.rotation.x = Math.PI / 2;
-        rim.position.y = 0.94;
-        station.add(rim);
+          const rim = new THREE.Mesh(
+            new THREE.TorusGeometry(0.52, 0.06, 8, 20),
+            new THREE.MeshStandardMaterial({ color: '#ef4444', roughness: 0.4 })
+          );
+          rim.rotation.x = Math.PI / 2;
+          rim.position.y = 0.94;
+          station.add(rim);
 
-        const hole = new THREE.Mesh(
-          new THREE.CircleGeometry(0.46, 16),
-          new THREE.MeshBasicMaterial({ color: '#0f172a' })
-        );
-        hole.rotation.x = -Math.PI / 2;
-        hole.position.y = 0.935;
-        station.add(hole);
+          const hole = new THREE.Mesh(
+            new THREE.CircleGeometry(0.46, 16),
+            new THREE.MeshBasicMaterial({ color: '#0f172a' })
+          );
+          hole.rotation.x = -Math.PI / 2;
+          hole.position.y = 0.935;
+          station.add(hole);
+        }
       } else if (t.type === TILE_TYPE.CONVEYOR) {
         const body = new THREE.Mesh(
           new THREE.BoxGeometry(TILE * 0.96, 0.88, TILE * 0.96),
@@ -575,15 +667,15 @@ export function buildKitchenDiorama(levelDef, parsedGrid) {
         }
       }
 
-      // Item anchor on top of station
+      // Item anchor on top of station (flush with measured PBR model top)
       const anchor = new THREE.Group();
-      anchor.position.y = t.type === TILE_TYPE.CHOPPING ? 1.11 : 1.04;
+      anchor.position.y = stationTopY;
       station.add(anchor);
       vis.itemAnchor = anchor;
 
       // Dynamic fire flames mesh (hidden unless tile.fire > 0)
       const fireGroup = new THREE.Group();
-      fireGroup.position.y = 1.1;
+      fireGroup.position.y = stationTopY + 0.04;
       fireGroup.visible = false;
       const flameMatOuter = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 0.72, 0.1) });
       const flameMatInner = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 2.2, 0.4) });
