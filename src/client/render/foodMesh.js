@@ -3,6 +3,7 @@ import * as THREE from 'three';
 
 const matCache = new Map();
 const texCache = new Map();
+const geoCache = new Map();
 function stdMat(key, opts) {
   if (!matCache.has(key)) {
     matCache.set(key, new THREE.MeshStandardMaterial(opts));
@@ -14,6 +15,420 @@ function physMat(key, opts) {
     matCache.set(key, new THREE.MeshPhysicalMaterial(opts));
   }
   return matCache.get(key);
+}
+function cachedGeo(key, factory) {
+  if (!geoCache.has(key)) {
+    geoCache.set(key, factory());
+  }
+  return geoCache.get(key);
+}
+
+// =============================================================================
+// HD PROCEDURAL TOMATO TEXTURES & SCULPTED GEOMETRIES (Step 2A Prototype)
+// =============================================================================
+function getTomatoSkinTexture() {
+  const key = 'tomatoSkinTex';
+  if (texCache.has(key)) return texCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 256;
+  const ctx = c.getContext('2d');
+
+  // Sun-ripened heirloom red vertical gradient (warm shoulder -> rich crimson -> deep ruby base)
+  const grad = ctx.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0.0, '#d95326');
+  grad.addColorStop(0.11, '#e62a26');
+  grad.addColorStop(0.45, '#dc1c22');
+  grad.addColorStop(0.82, '#be141b');
+  grad.addColorStop(1.0, '#991017');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 256);
+
+  // Delicate subtle sunlit shoulder striation near the calyx crown
+  for (let i = 0; i < 24; i++) {
+    const x = (i / 24) * 256;
+    const w = 4 + (i % 3) * 3;
+    const sg = ctx.createLinearGradient(0, 0, 0, 44);
+    sg.addColorStop(0, i % 2 === 0 ? 'rgba(132, 204, 22, 0.24)' : 'rgba(251, 146, 60, 0.22)');
+    sg.addColorStop(1, 'rgba(220, 28, 34, 0)');
+    ctx.fillStyle = sg;
+    ctx.fillRect(x, 0, w, 44);
+  }
+
+  // Soft natural organic mottling & micro-flecks so skin feels like real produce, not flat plastic
+  for (let i = 0; i < 120; i++) {
+    const rx = (i * 73 + 19) % 256;
+    const ry = 22 + ((i * 53 + 11) % 212);
+    const rad = 6 + (i % 12);
+    ctx.fillStyle = i % 3 === 0 ? 'rgba(255, 138, 112, 0.085)' : 'rgba(127, 15, 22, 0.085)';
+    ctx.beginPath();
+    ctx.ellipse(rx, ry, rad * 1.2, rad * 0.85, (i * 0.5) % Math.PI, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Tiny subtle golden-pink skin speckles
+  for (let i = 0; i < 160; i++) {
+    const sx = (i * 97 + 13) % 256;
+    const sy = 16 + ((i * 67 + 7) % 224);
+    ctx.fillStyle = 'rgba(255, 225, 200, 0.14)';
+    ctx.fillRect(sx, sy, 1.5, 1.5);
+  }
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  texCache.set(key, tex);
+  return tex;
+}
+
+function getTomatoSkinBumpTexture() {
+  const key = 'tomatoSkinBump';
+  if (texCache.has(key)) return texCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 180; i++) {
+    const x = (i * 41 + 7) % 128;
+    const y = (i * 67 + 13) % 128;
+    const v = 114 + (i % 28);
+    ctx.fillStyle = `rgb(${v},${v},${v})`;
+    ctx.beginPath();
+    ctx.arc(x, y, 2 + (i % 4), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  texCache.set(key, tex);
+  return tex;
+}
+
+function getTomatoSliceTextures() {
+  const key = 'tomatoSlicePack';
+  if (texCache.has(key)) return texCache.get(key);
+
+  const size = 256;
+  const cx = size / 2;
+  const cy = size / 2;
+
+  const cMap = document.createElement('canvas');
+  const cBump = document.createElement('canvas');
+  cMap.width = cBump.width = size;
+  cMap.height = cBump.height = size;
+  const ctx = cMap.getContext('2d');
+  const bCtx = cBump.getContext('2d');
+
+  // Base outer crimson peel
+  ctx.fillStyle = '#b91c1c';
+  ctx.fillRect(0, 0, size, size);
+  bCtx.fillStyle = '#d8d8d8';
+  bCtx.fillRect(0, 0, size, size);
+
+  // Outer fleshy red pericarp wall
+  const fleshGrad = ctx.createRadialGradient(cx, cy, 18, cx, cy, 118);
+  fleshGrad.addColorStop(0.0, '#fca5a5');
+  fleshGrad.addColorStop(0.28, '#f87171');
+  fleshGrad.addColorStop(0.78, '#ef3333');
+  fleshGrad.addColorStop(0.93, '#dc2626');
+  fleshGrad.addColorStop(1.0, '#b91c1c');
+  ctx.fillStyle = fleshGrad;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 120, 0, Math.PI * 2);
+  ctx.fill();
+
+  bCtx.fillStyle = '#e0e0e0';
+  bCtx.beginPath();
+  bCtx.arc(cx, cy, 118, 0, Math.PI * 2);
+  bCtx.fill();
+
+  // 5 juicy recessed radial seed chambers (locules) + golden-cream seeds
+  const chambers = 5;
+  for (let i = 0; i < chambers; i++) {
+    const a = (i / chambers) * Math.PI * 2 + 0.18;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(a);
+
+    // Recessed wet ruby gel pocket (kidney/teardrop chamber)
+    const gelGrad = ctx.createRadialGradient(64, 0, 6, 64, 0, 36);
+    gelGrad.addColorStop(0, '#991b1b');
+    gelGrad.addColorStop(0.65, '#b91c1c');
+    gelGrad.addColorStop(1, '#dc2626');
+    ctx.fillStyle = gelGrad;
+    ctx.beginPath();
+    ctx.moveTo(28, 0);
+    ctx.bezierCurveTo(38, -32, 86, -42, 98, -14);
+    ctx.quadraticCurveTo(104, 0, 98, 14);
+    ctx.bezierCurveTo(86, 42, 38, 32, 28, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // Soft translucent membrane rim around chamber
+    ctx.strokeStyle = 'rgba(254, 202, 202, 0.55)';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Wet specular streak inside gel pocket
+    ctx.fillStyle = 'rgba(255, 232, 232, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(68, -10, 14, 5, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Bump map: recessed wet gel chamber
+    bCtx.save();
+    bCtx.translate(cx, cy);
+    bCtx.rotate(a);
+    bCtx.fillStyle = '#484848';
+    bCtx.beginPath();
+    bCtx.moveTo(28, 0);
+    bCtx.bezierCurveTo(38, -32, 86, -42, 98, -14);
+    bCtx.quadraticCurveTo(104, 0, 98, 14);
+    bCtx.bezierCurveTo(86, 42, 38, 32, 28, 0);
+    bCtx.closePath();
+    bCtx.fill();
+
+    // 5 teardrop seeds nestled inside each chamber
+    const seedCoords = [
+      [50, -12, -0.35],
+      [68, -18, -0.15],
+      [82, -6, 0.1],
+      [78, 13, 0.35],
+      [54, 13, 0.45],
+    ];
+    for (const [sx, sy, rot] of seedCoords) {
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(rot);
+      ctx.fillStyle = '#fef08a';
+      ctx.strokeStyle = '#ca8a04';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 6.2, 3.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+
+      bCtx.save();
+      bCtx.translate(sx, sy);
+      bCtx.rotate(rot);
+      bCtx.fillStyle = '#ffffff';
+      bCtx.beginPath();
+      bCtx.ellipse(0, 0, 6.5, 3.8, 0, 0, Math.PI * 2);
+      bCtx.fill();
+      bCtx.restore();
+    }
+    bCtx.restore();
+    ctx.restore();
+
+    // Subtle light fleshy radial vein on septum spoke
+    const spokeA = a + Math.PI / chambers;
+    ctx.strokeStyle = 'rgba(255, 218, 218, 0.42)';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(spokeA) * 14, cy + Math.sin(spokeA) * 14);
+    ctx.lineTo(cx + Math.cos(spokeA) * 102, cy + Math.sin(spokeA) * 102);
+    ctx.stroke();
+  }
+
+  // Pale rosy central core detail
+  const coreGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 26);
+  coreGrad.addColorStop(0, '#ffe4e6');
+  coreGrad.addColorStop(0.65, '#fca5a5');
+  coreGrad.addColorStop(1, 'rgba(248, 113, 113, 0)');
+  ctx.fillStyle = coreGrad;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 26, 0, Math.PI * 2);
+  ctx.fill();
+
+  const map = new THREE.CanvasTexture(cMap);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = 8;
+  const bumpMap = new THREE.CanvasTexture(cBump);
+  bumpMap.anisotropy = 8;
+  const pack = { map, bumpMap };
+  texCache.set(key, pack);
+  return pack;
+}
+
+function getTomatoBurnedTexture() {
+  const key = 'tomatoBurnedTex';
+  if (texCache.has(key)) return texCache.get(key);
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#1b1817';
+  ctx.fillRect(0, 0, 128, 128);
+  // Matte blistered ash & soot patches
+  for (let i = 0; i < 80; i++) {
+    const x = (i * 53 + 11) % 128;
+    const y = (i * 79 + 5) % 128;
+    ctx.fillStyle = i % 3 === 0 ? 'rgba(56, 48, 45, 0.55)' : 'rgba(12, 10, 9, 0.65)';
+    ctx.beginPath();
+    ctx.arc(x, y, 3 + (i % 6), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Faint charred skin cracks
+  ctx.strokeStyle = 'rgba(72, 34, 20, 0.55)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(18, 28);
+  ctx.lineTo(52, 54);
+  ctx.lineTo(96, 38);
+  ctx.moveTo(34, 98);
+  ctx.lineTo(72, 74);
+  ctx.lineTo(110, 92);
+  ctx.stroke();
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  texCache.set(key, tex);
+  return tex;
+}
+
+function getSculptedTomatoBodyGeo() {
+  return cachedGeo('tomatoBodyHD', () => {
+    const geo = new THREE.SphereGeometry(0.245, 24, 18);
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      let x = pos.getX(i);
+      let y = pos.getY(i);
+      let z = pos.getZ(i);
+      const rXZ = Math.hypot(x, z);
+      const theta = Math.atan2(z, x);
+      const ny = y / 0.245; // -1 (bottom) .. +1 (top)
+      const equatorMask = Math.max(0, 1 - ny * ny);
+
+      // Gentle 5-lobe heirloom tomato ribbing around equator
+      const rib = 1.0 + 0.045 * Math.cos(theta * 5.0) * equatorMask;
+      x *= 1.06 * rib;
+      z *= 1.06 * rib;
+      y *= 0.85;
+
+      // Natural crown dimple at the top where the star calyx sits
+      if (ny > 0.65) {
+        const crown = (ny - 0.65) / 0.35;
+        y -= crown * crown * 0.036;
+      }
+      // Subtle flattening on the bottom so tomato sits solidly on surfaces
+      if (ny < -0.78) {
+        const flat = (-0.78 - ny) / 0.22;
+        y += flat * 0.018;
+      }
+      // Tiny natural asymmetry so silhouette feels hand-sculpted
+      if (rXZ > 0.01) {
+        y += Math.sin(theta * 2.0 + 0.6) * 0.004 * equatorMask;
+      }
+      pos.setXYZ(i, x, y, z);
+    }
+    geo.computeVertexNormals();
+    return geo;
+  });
+}
+
+function getTomatoCalyxGeo() {
+  return cachedGeo('tomatoCalyxHD', () => {
+    const positions = [];
+    const indices = [];
+    const leaves = 5;
+    const segs = 4;
+
+    for (let l = 0; l < leaves; l++) {
+      const angle = (l / leaves) * Math.PI * 2 + (l % 2 ? 0.09 : -0.06);
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      const perpX = -sinA;
+      const perpZ = cosA;
+      const len = 0.128 + (l % 3) * 0.014;
+      const baseIdx = positions.length / 3;
+
+      // Center root + cross-section rings (left, ridge, right) + pointed tip
+      positions.push(0, 0.008, 0); // 0: root
+      for (let s = 1; s < segs; s++) {
+        const t = s / segs;
+        const r = 0.012 + t * len;
+        const w = Math.sin(t * Math.PI) * 0.034 * (1 - t * 0.2);
+        const archY = 0.01 + Math.sin(t * Math.PI * 0.8) * 0.016 - t * t * 0.038;
+        const cx = cosA * r;
+        const cz = sinA * r;
+
+        positions.push(cx - perpX * w, archY - 0.005, cz - perpZ * w); // left
+        positions.push(cx, archY + 0.006, cz); // center ridge
+        positions.push(cx + perpX * w, archY - 0.005, cz + perpZ * w); // right
+      }
+      // Sharp leaf tip curling slightly upward
+      const tipR = 0.012 + len;
+      const tipY = -0.012 + (l % 2) * 0.008;
+      positions.push(cosA * tipR, tipY, sinA * tipR);
+      const tipIdx = baseIdx + 1 + (segs - 1) * 3;
+
+      // Root fan triangles
+      indices.push(baseIdx, baseIdx + 2, baseIdx + 1);
+      indices.push(baseIdx, baseIdx + 3, baseIdx + 2);
+      // Mid segment quads (split into left & right ridge strips)
+      for (let s = 0; s < segs - 2; s++) {
+        const r0 = baseIdx + 1 + s * 3;
+        const r1 = r0 + 3;
+        indices.push(r0, r0 + 1, r1);
+        indices.push(r0 + 1, r1 + 1, r1);
+        indices.push(r0 + 1, r0 + 2, r1 + 1);
+        indices.push(r0 + 2, r1 + 2, r1 + 1);
+      }
+      // Tip fan triangles
+      const lastRow = baseIdx + 1 + (segs - 2) * 3;
+      indices.push(lastRow, lastRow + 1, tipIdx);
+      indices.push(lastRow + 1, lastRow + 2, tipIdx);
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    return geo;
+  });
+}
+
+function getTomatoStemGeo() {
+  return cachedGeo('tomatoStemHD', () => {
+    const curve = new THREE.QuadraticBezierCurve3(
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0.012, 0.042, 0.006),
+      new THREE.Vector3(0.028, 0.072, 0.014)
+    );
+    return new THREE.TubeGeometry(curve, 6, 0.013, 7, false);
+  });
+}
+
+function getTomatoSliceMaterials(isBurned = false) {
+  if (isBurned) {
+    const burnedMat = stdMat('tomato_burned', {
+      color: '#ffffff',
+      map: getTomatoBurnedTexture(),
+      roughness: 0.92,
+      metalness: 0.04,
+    });
+    return [burnedMat, burnedMat, burnedMat];
+  }
+  const sliceTex = getTomatoSliceTextures();
+  const sideMat = physMat('tomatoSliceSideHD', {
+    color: '#c81e1e',
+    roughness: 0.24,
+    metalness: 0.02,
+    clearcoat: 0.78,
+    clearcoatRoughness: 0.16,
+  });
+  const topMat = physMat('tomatoSliceTopHD', {
+    color: '#ffffff',
+    map: sliceTex.map,
+    bumpMap: sliceTex.bumpMap,
+    bumpScale: 0.014,
+    roughness: 0.2,
+    metalness: 0.01,
+    clearcoat: 0.9,
+    clearcoatRoughness: 0.1,
+  });
+  return [sideMat, topMat, topMat];
 }
 
 function getMeatTexture(state) {
@@ -123,49 +538,91 @@ export function createIngredientMesh(type, state = 'raw') {
   const isBurned = state === 'burned';
 
   if (type === 'tomato') {
-    const bodyMat = physMat(isBurned ? 'burned' : 'tomato', {
-      color: isBurned ? '#1c1917' : '#dc1f1f',
-      roughness: 0.22,
-      metalness: 0.02,
-      clearcoat: 0.72,
-      clearcoatRoughness: 0.16,
-    });
     if (state === 'raw') {
-      const m = new THREE.Mesh(new THREE.SphereGeometry(0.24, 18, 14), bodyMat);
-      m.scale.set(1.08, 0.86, 1.08);
-      m.position.y = 0.2;
-      m.castShadow = true;
-      g.add(m);
-      // Green stem
+      const skinMat = physMat('tomatoSkinHD', {
+        color: '#ffffff',
+        map: getTomatoSkinTexture(),
+        bumpMap: getTomatoSkinBumpTexture(),
+        bumpScale: 0.006,
+        roughness: 0.2,
+        metalness: 0.02,
+        clearcoat: 0.85,
+        clearcoatRoughness: 0.14,
+        sheen: 0.15,
+        sheenColor: new THREE.Color('#ff9e80'),
+      });
+      const body = new THREE.Mesh(getSculptedTomatoBodyGeo(), skinMat);
+      body.position.y = 0.2;
+      body.castShadow = true;
+      body.receiveShadow = true;
+      g.add(body);
+
+      // Sculpted 5-point star calyx hugging the top dimple + tiny curved stem
+      const calyxMat = stdMat('tomatoCalyxLeaf', {
+        color: '#166534',
+        roughness: 0.56,
+        side: THREE.DoubleSide,
+      });
+      const calyx = new THREE.Mesh(getTomatoCalyxGeo(), calyxMat);
+      calyx.position.y = 0.376;
+      calyx.castShadow = true;
+      g.add(calyx);
+
       const stem = new THREE.Mesh(
-        new THREE.ConeGeometry(0.1, 0.08, 5),
-        stdMat('leafDark', { color: '#15803d', roughness: 0.6 })
+        getTomatoStemGeo(),
+        stdMat('tomatoStem', { color: '#3f6212', roughness: 0.68 })
       );
-      stem.position.y = 0.41;
-      stem.rotation.x = Math.PI;
+      stem.position.y = 0.382;
+      stem.castShadow = true;
       g.add(stem);
+
+      // Subtle glossy fresh water dewdrops on the upper shoulder
+      const dewGeo = cachedGeo('tomatoDewdropGeo', () => new THREE.SphereGeometry(0.013, 8, 6));
+      const dewMat = physMat('tomatoDewdrop', {
+        color: '#fff5f5',
+        roughness: 0.04,
+        metalness: 0.0,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.03,
+        transparent: true,
+        opacity: 0.62,
+      });
+      const dew1 = new THREE.Mesh(dewGeo, dewMat);
+      dew1.scale.set(1.0, 0.72, 1.0);
+      dew1.position.set(0.142, 0.344, 0.125);
+      const dew2 = new THREE.Mesh(dewGeo, dewMat);
+      dew2.scale.set(0.75, 0.55, 0.75);
+      dew2.position.set(0.182, 0.316, 0.104);
+      g.add(dew1, dew2);
     } else {
-      // Chopped tomato slices
-      for (let i = 0; i < 3; i++) {
-        const s = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.06, 14), bodyMat);
-        s.position.set((i - 1) * 0.08, 0.05 + i * 0.055, (i % 2 ? 1 : -1) * 0.06);
-        s.rotation.z = (i - 1) * 0.2;
+      // Chopped or burned tomato slices (juicy radial seed chambers or matte charred)
+      const sliceGeo = cachedGeo('tomatoSliceHDGeo', () => new THREE.CylinderGeometry(0.19, 0.19, 0.052, 24));
+      const sliceMats = getTomatoSliceMaterials(isBurned);
+      const layouts = [
+        { x: -0.09, y: 0.032, z: 0.045, rx: 0.06, ry: 0.25, rz: -0.14 },
+        { x: 0.075, y: 0.062, z: -0.05, rx: -0.08, ry: 1.15, rz: 0.18 },
+        { x: -0.005, y: 0.105, z: 0.008, rx: 0.12, ry: 2.35, rz: -0.08 },
+      ];
+      for (const l of layouts) {
+        const s = new THREE.Mesh(sliceGeo, sliceMats);
+        s.position.set(l.x, l.y, l.z);
+        s.rotation.set(l.rx, l.ry, l.rz);
         s.castShadow = true;
+        s.receiveShadow = true;
         g.add(s);
-        if (!isBurned) {
-          const core = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.11, 0.11, 0.065, 10),
-            stdMat('tomatoCore', { color: '#ff8a80', roughness: 0.3 })
-          );
-          s.add(core);
-        }
       }
     }
   } else if (type === 'onion') {
-    const onionMat = stdMat(isBurned ? 'burned' : 'onion', {
-      color: isBurned ? '#27272a' : '#f3c16c',
-      roughness: 0.42,
-    });
+    const onionMat = isBurned
+      ? stdMat('onion_burned', {
+          color: '#27272a',
+          roughness: 0.92,
+          metalness: 0.04,
+        })
+      : stdMat('onion', {
+          color: '#f3c16c',
+          roughness: 0.42,
+        });
     if (state === 'raw') {
       const m = new THREE.Mesh(new THREE.SphereGeometry(0.23, 18, 14), onionMat);
       m.scale.set(1.0, 0.96, 1.0);
@@ -176,8 +633,8 @@ export function createIngredientMesh(type, state = 'raw') {
       tip.position.y = 0.45;
       g.add(tip);
     } else {
-      // Chopped onion rings
-      const ringMat = stdMat('onionRing', { color: '#fef3c7', roughness: 0.35 });
+      // Chopped or burned onion rings
+      const ringMat = isBurned ? onionMat : stdMat('onionRing', { color: '#fef3c7', roughness: 0.35 });
       for (let i = 0; i < 3; i++) {
         const ring = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.032, 8, 16), ringMat);
         ring.position.set((i - 1) * 0.07, 0.05 + i * 0.045, (i % 2 ? -1 : 1) * 0.05);
@@ -276,15 +733,16 @@ export function createIngredientMesh(type, state = 'raw') {
       g.add(seed);
     }
   } else if (type === 'cheese') {
-    const cMat = stdMat('cheese', { color: '#facc15', roughness: 0.38 });
     if (state === 'raw') {
-      const wedge = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.18, 3), cMat);
+      const cRawMat = stdMat('cheeseRaw', { color: '#facc15', roughness: 0.38 });
+      const wedge = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.18, 3), cRawMat);
       wedge.position.y = 0.1;
       wedge.rotation.y = 0.4;
       wedge.castShadow = true;
       g.add(wedge);
     } else {
-      const slice = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.04, 0.38), cMat);
+      const cChoppedMat = stdMat('cheeseChopped', { color: '#facc15', roughness: 0.38 });
+      const slice = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.04, 0.38), cChoppedMat);
       slice.position.y = 0.04;
       slice.rotation.y = Math.PI / 4;
       slice.castShadow = true;
@@ -486,18 +944,19 @@ export function createPlateMesh(plateState) {
       } else if (type === 'cheese') {
         const ch = new THREE.Mesh(
           new THREE.BoxGeometry(0.38, 0.032, 0.38),
-          stdMat('cheese', { color: '#facc15', roughness: 0.35 })
+          stdMat('cheeseBurger', { color: '#facc15', roughness: 0.35 })
         );
         ch.position.y = y + 0.012;
         ch.rotation.y = Math.PI / 4;
         g.add(ch);
         y += 0.035;
       } else if (type === 'tomato') {
-        const tm = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.22, 0.22, 0.045, 16),
-          stdMat('tomato', { color: '#ef2f2f', roughness: 0.25 })
-        );
-        tm.position.y = y + 0.02;
+        const burgerTomGeo = cachedGeo('tomatoBurgerSliceHDGeo', () => new THREE.CylinderGeometry(0.23, 0.23, 0.046, 24));
+        const tm = new THREE.Mesh(burgerTomGeo, getTomatoSliceMaterials(false));
+        tm.position.set(0.018, y + 0.022, 0.014);
+        tm.rotation.y = 0.55;
+        tm.castShadow = true;
+        tm.receiveShadow = true;
         g.add(tm);
         y += 0.048;
       }
